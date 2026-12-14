@@ -72,6 +72,56 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 static double server_jitter[MAX_URLS];     // last RTT spread per URL; <0 = failed
 static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 = unknown
 
+#define HISTORY_LEN 8
+
+// Per-server sample history: the offset estimate is a least-squares
+// regression over the ring evaluated at the newest sample, so one
+// spike-corrupted round does not move it
+struct sample { double t, offset; long long res; };
+static struct sample hist[MAX_URLS][HISTORY_LEN];
+static int hist_n[MAX_URLS];
+
+// A clock step invalidates all stored offsets: they were measured against
+// the old clock. Slews are gradual: shift the stored samples by what was
+// applied instead (done in update_clock).
+static void history_clear_all(void) {
+  memset(hist_n, 0, sizeof hist_n);
+}
+
+static double now_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / NS_SEC;
+}
+
+// Record one measurement of server i and return the history-based estimate:
+// regression offset at the newest sample, and its uncertainty width in ns
+static void history_push(int i, double offset, long long res,
+  double *est_offset, long long *est_res) {
+  struct sample *h = hist[i];
+  if (hist_n[i] == HISTORY_LEN)
+    memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
+  else
+    hist_n[i]++;
+  h[hist_n[i] - 1] = (struct sample){ now_s(), offset, res };
+
+  int n = hist_n[i];
+  double est = h[n - 1].offset;
+  if (n >= 2) {
+    double mt = 0.0, mo = 0.0;
+    for (int j = 0; j < n; j++) { mt += h[j].t; mo += h[j].offset; }
+    mt /= n; mo /= n;
+    double cov = 0.0, var = 0.0;
+    for (int j = 0; j < n; j++) {
+      cov += (h[j].t - mt) * (h[j].offset - mo);
+      var += (h[j].t - mt) * (h[j].t - mt);
+    }
+    if (var > 0.0) est = mo + (cov / var) * (h[n - 1].t - mt);
+  }
+  *est_offset = est;
+  *est_res = res;
+}
+
 // Record a jitter measurement: the last value for this round, and the
 // minimum across rounds for ranking -- a server with one clean round keeps
 // its good rank through later spikes
@@ -714,19 +764,28 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
   // Too large to slew (adjtime is ~0.5 ms/s): step instead of slewing
   if (is_slew_mode() && dabs(avgtime) > STEP_THRESHOLD) {
     int ret = set_clock(avgtime);
-    if (ret == 0)
+    if (ret == 0) {
+      history_clear_all();   // stored offsets were measured against the old clock
       sanity_mode = true;
+    }
     starttime = 0;
     return ret < 0 ? -1 : DEFAULT_MIN_SLEEP;
   }
 
   if (sync_mode == SYNC_MODE_SET && set_clock(avgtime) < 0)
     return -1;
+  if (sync_mode == SYNC_MODE_SET)
+    history_clear_all();
   if (is_slew_mode()) {
     if (adjust_clock(avgtime) < 0) {
       print_log(1, "adjtime failed: %s", strerror(errno));
       return -1;
     }
+    // The slew removes avgtime of offset: shift the stored samples so the
+    // regression is not biased toward pre-slew values while it decays
+    for (int i = 0; i < MAX_URLS; i++)
+      for (int j = 0; j < hist_n[i]; j++)
+        hist[i][j].offset -= avgtime;
   }
 
   if (daemon_mode && is_drift_mode()) {
@@ -976,7 +1035,10 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
     if (sanity_mode && dabs(o) > MAX_OFFSET)
       continue;
     jitter_note(i, j);
-    samples[n++] = (struct timesample){ urls[i], o, r, sres };
+    double eo;
+    long long eres;
+    history_push(i, o, sres, &eo, &eres);
+    samples[n++] = (struct timesample){ urls[i], eo, r, eres };
   }
   if (n < 2) return;   // nobody else measurable: keep the primary
 
@@ -1040,6 +1102,12 @@ static int poll_servers(int argc, char *argv[], int precision,
     print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
       urls[best], to_ms(*avgtime), to_ms(rtt), to_ms(jitter), to_ms((double)res / NS_SEC));
   jitter_note(best, jitter);
+  // Smooth the primary's offset over its sample history
+  double est;
+  long long eres;
+  history_push(best, *avgtime, res, &est, &eres);
+  *avgtime = est;
+  if (eres > res) res = eres;
   *resolution = res;
   *min_rtt = rtt;
   *valid_servers = 1;

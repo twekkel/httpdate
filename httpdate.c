@@ -433,12 +433,17 @@ done:
   return ret;
 }
 
+// *used_res gets the coarsest resolution among the samples that survived
+// the outlier filter, so the reported uncertainty describes the consensus,
+// not a dropped sample
 static int calculate_offset(struct timesample samples[], int valid_samples,
-  double *out, int *used_samples) {
+  double *out, int *used_samples, long long *used_res) {
   // Two servers that disagree: trust the one with the lowest RTT
   if (valid_samples == 2 && dabs(samples[0].offset - samples[1].offset) > 0.5) {
-    *out = (samples[0].rtt < samples[1].rtt) ? samples[0].offset : samples[1].offset;
+    int best = samples[0].rtt < samples[1].rtt ? 0 : 1;
+    *out = samples[best].offset;
     *used_samples = 1;
+    *used_res = samples[best].resolution;
     return 0;
   }
 
@@ -475,6 +480,7 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   double weighted_sum = 0.0;
   double total_weight = 0.0;
   int used = 0;
+  long long max_used_res = 0;
 
   for (int j = 0; j < valid_samples; j++) {
     if (dabs(samples[j].offset - median_offset) > threshold) {
@@ -489,12 +495,14 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
     weighted_sum += samples[j].offset * weight;
     total_weight += weight;
     used++;
+    max_used_res = max_ll(max_used_res, samples[j].resolution);
   }
 
   if (total_weight <= 0)
     return -1;
 
   *used_samples = used;
+  *used_res = max_used_res;
   *out = weighted_sum / total_weight;
   return 0;
 }
@@ -946,7 +954,6 @@ static void confirm_startup(void) {
 static void consensus_fallback(char **urls, int n_urls, int precision, int best,
   double *avgtime, long long *resolution, double *min_rtt, int *valid_servers) {
   struct timesample samples[MAX_URLS];
-  long long max_res = *resolution;
   int n = 0;
 
   samples[n++] = (struct timesample){ urls[best], *avgtime, *min_rtt, *resolution };
@@ -959,16 +966,16 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
     if (sanity_mode && dabs(o) > MAX_OFFSET)
       continue;
     server_jitter[i] = j;
-    max_res = max_ll(max_res, sres);
     samples[n++] = (struct timesample){ urls[i], o, r, sres };
   }
   if (n < 2) return;   // nobody else measurable: keep the primary
 
   int used = 0;
-  if (calculate_offset(samples, n, avgtime, &used) < 0)
+  long long used_res = *resolution;
+  if (calculate_offset(samples, n, avgtime, &used, &used_res) < 0)
     return;
 
-  *resolution    = max_res;   // conservative: the coarsest server
+  *resolution    = used_res;   // coarsest of the servers that survived consensus
   *min_rtt       = samples[0].rtt;
   for (int j = 1; j < n; j++)
     *min_rtt = min_d(*min_rtt, samples[j].rtt);

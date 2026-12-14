@@ -38,6 +38,10 @@ httpdate: $(OBJS)
 test: httpdate
 	./httpdate example.com example.net https://example.com
 
+# Local test suite, no external network needed (synthetic servers on 127.0.0.1)
+check: httpdate
+	./tests/run.sh
+
 install: all
 	install -d $(DESTDIR)$(SBINDIR) $(DESTDIR)$(MANDIR)/man8
 	install -m 755 httpdate $(DESTDIR)$(SBINDIR)/httpdate
@@ -52,4 +56,4 @@ clean:
 
 -include $(wildcard *.d)
 
-.PHONY: all clean install test uninstall
+.PHONY: all check clean install test uninstall

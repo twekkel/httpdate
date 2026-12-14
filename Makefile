@@ -35,12 +35,13 @@ httpdate: $(OBJS)
 %.o: %.c
 	$(CC) $(CFLAGS) $(NTPCFLAGS) $(METRICSCFLAGS) $(DEPFLAGS) -c $< -o $@
 
-test: httpdate
-	./httpdate example.com example.net https://example.com
-
-# Local test suite, no external network needed (synthetic servers on 127.0.0.1)
+# Local test suite first (no external network needed: synthetic servers on
+# 127.0.0.1), then the network smoke test
 check: httpdate
 	./tests/run.sh
+
+test: check
+	./httpdate example.com example.net https://example.com
 
 install: all
 	install -d $(DESTDIR)$(SBINDIR) $(DESTDIR)$(MANDIR)/man8

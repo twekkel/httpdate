@@ -276,8 +276,14 @@ static int poll_at(struct session *s, long long when, long long comp_ns,
   // Local second in which the request reaches the server
   time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + comp_ns / 2) / NS_SEC;
 
-  while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL) == EINTR)
+  // clock_nanosleep returns the error number directly, not -1/errno
+  int sleep_rc;
+  while ((sleep_rc = clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL)) == EINTR)
     ;
+  if (sleep_rc != 0) {
+    print_log(1, "%s clock_nanosleep: %s", s->url, strerror(sleep_rc));
+    return -1;
+  }
 
   s->date[0] = '\0';
   CURLcode res = curl_easy_perform(s->curl);
@@ -434,8 +440,15 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   insert_sort(tmp, valid_samples);
   double mad = tmp[valid_samples / 2];
 
-  // Drop samples more than 3 MADs away from the median
+  // Drop samples more than 3 MADs away from the median. With exactly
+  // agreeing samples MAD is 0 and the threshold would drop valid samples,
+  // so floor it at the median resolution
   double threshold = 3.0 * mad;
+  for (int j = 0; j < valid_samples; j++)
+    tmp[j] = (double)samples[j].resolution;
+  insert_sort(tmp, valid_samples);
+  double res_floor = tmp[valid_samples / 2] / NS_SEC;
+  if (threshold < res_floor) threshold = res_floor;
 
   double weighted_sum = 0.0;
   double total_weight = 0.0;

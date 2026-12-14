@@ -123,6 +123,11 @@ static void history_push(int i, double offset, long long res,
         double dt = h[b].t - h[a].t;
         if (dt > 0.0) slopes[ns++] = (h[b].offset - h[a].offset) / dt;
       }
+    if (ns == 0) {   // all samples share a timestamp: no slope information
+      *est_offset = est;
+      *est_slope = 0.0;
+      return;
+    }
     insert_sort(slopes, ns);
     slope = slopes[ns / 2];
     double inter[HISTORY_LEN];
@@ -418,7 +423,9 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     max_ns = max_ll(max_ns, rtt_ns);
     total_ns += rtt_ns;
 
-    nap >>= 1;
+    // Halve the step magnitude and keep the sign explicit: right-shifting a
+    // negative long long is implementation-defined
+    nap = llabs(nap) >> 1;
     if (polls++ == 0)
       first_offset = sec_offset;
     else if (sec_offset != prev_offset)
@@ -1150,7 +1157,7 @@ static int poll_servers(int argc, char *argv[], int precision,
     if (i == best) continue;
 
     double srtt = 0.0, sjit = 0.0;
-    int rc = sanity_check(urls[i], tick, window, *avgtime, &srtt, &sjit);
+    int rc = sanity_check(urls[i], tick, window, ts.offset, &srtt, &sjit);
     disagree |= rc > 0;
     if (rc != 0) {
       server_jitter[i] = -1;

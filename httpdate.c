@@ -1032,7 +1032,8 @@ static int poll_servers(int argc, char *argv[], int precision,
   long long window = 3 * res;
   long long rtt_floor = (long long)(rtt * NS_SEC);
   if (window < rtt_floor) window = rtt_floor;
-  if (window >= NS_SEC / 2) window = NS_SEC / 2 - 1;
+  bool window_clamped = window >= NS_SEC / 2;
+  if (window_clamped) window = NS_SEC / 2 - 1;
 
   bool disagree = false;
   for (int i = 0; i < n_urls; i++) {
@@ -1055,10 +1056,11 @@ static int poll_servers(int argc, char *argv[], int precision,
   }
 
   // Unreachable peers alone do not trigger this; one that answered and
-  // disagreed does. Neither does a noisy primary alone: only when its
-  // jitter degraded the resolution beyond the target precision is the single
-  // measurement not trusted.
-  if ((disagree && *valid_servers == 1) || res > (NS_SEC >> precision)) {
+  // disagreed does. A noisy primary alone does not either -- unless the
+  // sanity window hit the clamp, in which case the bracket test cannot
+  // discriminate and every peer "agrees" vacuously, so the single
+  // measurement is not trusted.
+  if ((disagree && *valid_servers == 1) || window_clamped) {
     print_log(1, "No server confirms %s, measuring all servers", urls[best]);
     consensus_fallback(urls, n_urls, precision, best, avgtime, resolution,
       min_rtt, valid_servers);

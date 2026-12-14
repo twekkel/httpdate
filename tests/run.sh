@@ -75,6 +75,12 @@ expect "bad clock (+5 s) as primary -> rejected" 125 /tmp/t5.out "Dropping outli
 timeout 90 $BIN -d $G0 $G1 $BC >/tmp/t6.out 2>&1
 expect "bad clock as peer -> rejected" 125 /tmp/t6.out "sanity check failed"
 
+timeout 90 $BIN -d -p 9 $SP $G0 $G1 >/tmp/t9.out 2>&1
+expect "spiky primary at -p 9, jitter floors resolution" 250 /tmp/t9.out "measuring all servers"
+
+timeout 90 $BIN -d $JU $G0 >/tmp/t10.out 2>&1
+expect "jittery server as primary" 125 /tmp/t10.out
+
 start hang $P5
 timeout 90 $BIN -d $HG $G0 >/tmp/t7.out 2>&1
 expect "unresponsive server skipped" 125 /tmp/t7.out

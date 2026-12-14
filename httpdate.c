@@ -69,6 +69,7 @@ static const char *proxy = NULL;
 static const char *metrics_dir = NULL;   // -M: Prometheus metrics directory
 static int verbose       = 0;
 static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
+static double server_jitter[MAX_URLS];   // last RTT spread per URL; <0 = failed
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
 static volatile sig_atomic_t ntp_died = 0;   // set when the NTP child exits
@@ -205,153 +206,203 @@ static long long get_rtt(CURL *curl) {
   return (long long)(t_start - t_pre) * 1000LL;
 }
 
-static void setup_curl_handle(CURL *curl, struct curl_slist **list, const char *url, char *remotetime) {
-  *list = curl_slist_append(*list, "Cache-Control: no-cache");
+// One keep-alive connection to one server
+struct session {
+  CURL *curl;
+  struct curl_slist *hdrs;
+  const char *url;
+  char date[21];    // "DD Mon YYYY HH:MM:SS" of the last response
+};
 
-  if (proxy)
-    curl_easy_setopt(curl, CURLOPT_PROXY, proxy);
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, *list);
-  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, get_remote_time);
-  curl_easy_setopt(curl, CURLOPT_HEADERDATA, remotetime);
-  curl_easy_setopt(curl, CURLOPT_IPRESOLVE, ip_resolve);
-  curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-  curl_easy_setopt(curl, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-  curl_easy_setopt(curl, CURLOPT_URL, url);
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "httpdate/"VERSION);
-
-  if (!cert_mode) {
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-  }
-
-  if (verbose > 2) {
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
-  }
+static void session_close(struct session *s) {
+  curl_slist_free_all(s->hdrs);
+  curl_easy_cleanup(s->curl);
 }
 
-// Measure the offset of one server.
-// Returns 0 on success, -1 on failure.
-static int bisect(const char *url, int precision, double *offset, double *rtt,
-  int *polls_done) {
-  CURL *curl = NULL;
-  struct curl_slist *list = NULL;
-  CURLcode res;
-  struct timespec wake;
-  char remotetime[21] = {0};
-  int ret = -1;
-  double last_rtt = 0.0;
-  double total_rtt = 0.0;
-  double min_rtt = 0.0, max_rtt = 0.0;
-  long long sec_offset = 0, first_offset = 0, prev_offset = 0;
-  long long nap = NS_SEC;
-  long long rtt_ns = 0;
-  long long when = nap >> precision;
-  long long target;
-  int polls = 0;
+// Connect and issue one untimed request, so DNS, TCP and TLS setup are
+// out of the way before the timed polls. *rtt_ns gets that request's RTT.
+// Returns 0 on success; on failure the session is already closed.
+static int session_open(struct session *s, const char *url, long long *rtt_ns) {
+  *s = (struct session){ .curl = curl_easy_init(), .url = url };
+  if (!s->curl) return -1;
 
-  curl = curl_easy_init();
-  if (!curl) return -1;
+  CURL *c = s->curl;
+  s->hdrs = curl_slist_append(NULL, "Cache-Control: no-cache");
 
-  setup_curl_handle(curl, &list, url, remotetime);
+  if (proxy)
+    curl_easy_setopt(c, CURLOPT_PROXY, proxy);
+  curl_easy_setopt(c, CURLOPT_HTTPHEADER, s->hdrs);
+  curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, get_remote_time);
+  char *date = s->date;
+  curl_easy_setopt(c, CURLOPT_HEADERDATA, date);
+  curl_easy_setopt(c, CURLOPT_IPRESOLVE, ip_resolve);
+  curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+  curl_easy_setopt(c, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT, 5L);
+  curl_easy_setopt(c, CURLOPT_URL, url);
+  curl_easy_setopt(c, CURLOPT_USERAGENT, "httpdate/"VERSION);
+  if (!cert_mode) {
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+  }
+  if (verbose > 2)
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
 
-  // Eliminate connection setup time (DNS, TCP, TLS) before the poll loop.
-  res = curl_easy_perform(curl);
+  CURLcode res = curl_easy_perform(c);
   if (res != CURLE_OK) {
     print_log(1, "failed: %s %s", url, curl_easy_strerror(res));
-    goto cleanup;
+    session_close(s);
+    return -1;
   }
-  rtt_ns = get_rtt(curl);
-  last_rtt = (double)rtt_ns * 1e-9;
-  min_rtt = max_rtt = last_rtt;
+  *rtt_ns = get_rtt(c);
+  return 0;
+}
+
+// One request, scheduled so it reaches the server at sub-second local time
+// "when". comp_ns is the latency compensation (the minimum RTT seen so far,
+// so one spiked poll cannot misplace the next one); on exit *rtt_ns is the
+// new RTT. Returns 0 on success and fills sec_offset, -1 on failure.
+static int poll_at(struct session *s, long long when, long long comp_ns,
+  long long *sec_offset, long long *rtt_ns) {
+  struct timespec wake;
+  long long target = (when - comp_ns / 2) % NS_SEC;
+  if (target < 0) target += NS_SEC;
+
+  // Absolute wake time: next moment the wall clock reads "target" ns
+  clock_gettime(CLOCK_REALTIME, &wake);
+  if (wake.tv_nsec > target) wake.tv_sec++;
+  wake.tv_nsec = target;
+
+  // Local second in which the request reaches the server
+  time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + comp_ns / 2) / NS_SEC;
+
+  while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL) == EINTR)
+    ;
+
+  s->date[0] = '\0';
+  CURLcode res = curl_easy_perform(s->curl);
+  if (res != CURLE_OK) {
+    print_log(1, "failed: %s %s", s->url, curl_easy_strerror(res));
+    return -1;
+  }
+  *rtt_ns = get_rtt(s->curl);
+
+  if (s->date[0] == '\0') {
+    print_log(1, "%s no valid timestamp", s->url);
+    return -1;
+  }
+  *sec_offset = offset_sec(s->date, local_sec);
+  if (*sec_offset == LLONG_MAX) {
+    print_log(1, "%s unknown time format", s->url);
+    return -1;
+  }
+  return 0;
+}
+
+// Measure the offset of one server by bisecting the local second boundary.
+// *tick receives the estimated sub-second time of that boundary, *resolution
+// the uncertainty of the offset (never finer than the RTT jitter), *jitter
+// the RTT spread of the polls. Returns 0 on success, -1 on failure.
+static int bisect(const char *url, int precision, double *offset, double *rtt,
+  long long *resolution, double *jitter, long long *tick) {
+  struct session s;
+  long long rtt_ns, min_ns, max_ns, total_ns = 0;
+  long long nap = NS_SEC, when = nap >> precision;
+  long long sec_offset, first_offset = 0, prev_offset = 0;
+  int polls = 0;
+
+  if (session_open(&s, url, &rtt_ns) < 0) return -1;
+  min_ns = max_ns = rtt_ns;
 
   do {
     if (verbose > 1)
       print_log(0, "bisect: %i, when: %09lli", polls, when);
 
-    // Wait till we reach the desired time, "when" - latency
-    target = (when - rtt_ns / 2) % NS_SEC;
-    if (target < 0) target += NS_SEC;
-
-    // Absolute wake time: next moment the wall clock reads "target" ns
-    clock_gettime(CLOCK_REALTIME, &wake);
-    if (wake.tv_nsec > target) wake.tv_sec++;
-    wake.tv_nsec = target;
-
-    // Local second in which the request reaches the server
-    time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + rtt_ns / 2) / NS_SEC;
-
-    while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL) == EINTR)
-      ;
-
-    remotetime[0] = '\0';
-    res = curl_easy_perform(curl);
-    if (res != CURLE_OK) {
-      print_log(1, "failed: %s %s", url, curl_easy_strerror(res));
-      goto cleanup;
+    if (poll_at(&s, when, min_ns, &sec_offset, &rtt_ns) < 0) {
+      session_close(&s);
+      return -1;
     }
-
-    // rtt_ns contains round trip time in nanoseconds
-    rtt_ns = get_rtt(curl);
-    last_rtt = (double)rtt_ns * 1e-9;
-    if (last_rtt < min_rtt) min_rtt = last_rtt;
-    if (last_rtt > max_rtt) max_rtt = last_rtt;
-
-    if (remotetime[0] == '\0') {
-      print_log(1, "%s no timestamp", url);
-      goto cleanup;
-    }
-
-    sec_offset = offset_sec(remotetime, local_sec);
-    if (sec_offset == LLONG_MAX) {
-      print_log(1, "%s unknown time format", url);
-      goto cleanup;
-    }
-
-    polls++;
-    total_rtt += last_rtt;
+    if (rtt_ns < min_ns) min_ns = rtt_ns;
+    if (rtt_ns > max_ns) max_ns = rtt_ns;
+    total_ns += rtt_ns;
 
     nap >>= 1;
-    if (polls > 1) {
-      if (sec_offset != prev_offset) nap = -nap;
-    } else {
+    if (polls++ == 0)
       first_offset = sec_offset;
-    }
+    else if (sec_offset != prev_offset)
+      nap = -nap;
     prev_offset = sec_offset;
 
-    if (verbose > 1) {
-      print_log(0, "%-25s %s (%lld ms) => %lld", url, remotetime,
+    if (verbose > 1)
+      print_log(0, "%-25s %s (%lld ms) => %lld", url, s.date,
         rtt_ns / 1000000L, sec_offset);
-    }
 
     when += nap;
 
     // Stop if the RTT jitter exceeds the current bisection step size
-    double jitter = max_rtt - min_rtt;
-    double step_size = (double)llabs(nap) / NS_SEC;
-    if (jitter > step_size) {
+    if (max_ns - min_ns > llabs(nap)) {
       if (verbose > 1)
         print_log(0, "%s RTT jitter %lld ms exceeds step size %lld ms",
-          url, to_ms(jitter), to_ms(step_size));
+          url, (max_ns - min_ns) / 1000000LL, llabs(nap) / 1000000LL);
       break;
     }
   } while (polls < precision);
 
   if (verbose > 1) print_log(0, "when: %lld, nap: %lld", when, nap);
 
-  *polls_done = polls;
-
+  *tick   = when;
   *offset = -(double)first_offset + 1.0 - (double)when / (double)NS_SEC;
+  *rtt    = (double)total_ns / polls * 1e-9;
+  *jitter = (double)(max_ns - min_ns) * 1e-9;
+  // Never report a finer resolution than the jitter
+  long long res = NS_SEC >> polls;
+  if (max_ns - min_ns > res) res = max_ns - min_ns;
+  *resolution = res;
 
-  // Average RTT is only used to weight the servers in main()
-  *rtt = total_rtt / polls;
+  session_close(&s);
+  return 0;
+}
 
-  ret = 0;
+// Validate a server against the primary tick with two bracket polls at
+// tick -/+ window: the second-boundary bit must flip between them (a second
+// wrap adds +1 to both local and remote, cancelling the flip).
+// Returns 0 if the server agrees (filling avg RTT and jitter), 1 if it
+// answered but disagrees, -1 if it could not be measured.
+static int sanity_check(const char *url, long long tick, long long window,
+  double *rtt, double *jitter) {
+  struct session s;
+  long long rtt_ns, min_ns, max_ns, total_ns = 0, bit[2], w[2];
+  int ret = -1;
 
-cleanup:
-  if (list) curl_slist_free_all(list);
-  if (curl) curl_easy_cleanup(curl);
+  if (session_open(&s, url, &rtt_ns) < 0) return -1;
+  min_ns = max_ns = rtt_ns;
 
+  for (int k = 0; k < 2; k++) {
+    w[k] = ((tick + (k ? window : -window)) % NS_SEC + NS_SEC) % NS_SEC;
+    if (poll_at(&s, w[k], min_ns, &bit[k], &rtt_ns) < 0)
+      goto done;
+    if (rtt_ns < min_ns) min_ns = rtt_ns;
+    if (rtt_ns > max_ns) max_ns = rtt_ns;
+    total_ns += rtt_ns;
+  }
+
+  if (verbose > 1)
+    print_log(0, "%-25s sanity: %09lli / %09lli => %lld / %lld",
+      url, w[0], w[1], bit[0], bit[1]);
+
+  if (bit[1] - bit[0] != (w[1] < w[0])) {
+    *rtt    = (double)total_ns / 2.0 * 1e-9;
+    *jitter = (double)(max_ns - min_ns) * 1e-9;
+    ret = 0;
+  } else {
+    ret = 1;
+    if (verbose)
+      print_log(0, "%-25s | sanity check failed: tick outside +/- %lld ms window",
+        url, to_ms((double)window / NS_SEC));
+  }
+
+done:
+  session_close(&s);
   return ret;
 }
 
@@ -837,67 +888,133 @@ static void confirm_startup(void) {
   confirm_fd = -1;
 }
 
-// Measure all servers once and combine them into one offset and resolution.
-// Returns 0 on success, -1 when no usable time was obtained.
+// The primary is unconfirmed (nobody agrees with it, or its own jitter
+// degraded the resolution): bisect the other servers too and combine all
+// independent offsets with the median/MAD consensus. The primary's
+// measurement is reused, not repeated.
+static void consensus_fallback(char **urls, int n_urls, int precision, int best,
+  double *avgtime, long long *resolution, double *min_rtt, int *valid_servers) {
+  struct timesample samples[MAX_URLS];
+  long long max_res = *resolution;
+  int n = 0;
+
+  samples[n++] = (struct timesample){ urls[best], *avgtime, *min_rtt, *resolution };
+
+  for (int i = 0; i < n_urls; i++) {
+    double o, r, j;
+    long long tick, sres;
+    if (i == best || bisect(urls[i], precision, &o, &r, &sres, &j, &tick) < 0)
+      continue;
+    if (sanity_mode && dabs(o) > MAX_OFFSET)
+      continue;
+    server_jitter[i] = j;
+    if (sres > max_res) max_res = sres;
+    samples[n++] = (struct timesample){ urls[i], o, r, sres };
+  }
+  if (n < 2) return;   // nobody else measurable: keep the primary
+
+  int used = 0;
+  if (calculate_offset(samples, n, avgtime, &used) < 0)
+    return;
+
+  *resolution    = max_res;   // conservative: the coarsest server
+  *min_rtt       = samples[0].rtt;
+  for (int j = 1; j < n; j++)
+    if (samples[j].rtt < *min_rtt) *min_rtt = samples[j].rtt;
+  *valid_servers = used;
+}
+
+// Measure all servers once: bisect the least-jitter server in full and
+// validate the others with two bracket polls around its tick. Returns 0 on
+// success, -1 when no usable time was obtained.
 static int poll_servers(int argc, char *argv[], int precision,
   double *avgtime, long long *resolution, double *min_rtt,
   int *valid_servers) {
-  struct timesample samples[MAX_URLS] = {0};
-  int valid_samples = 0;
+  char **urls  = argv + optind;
+  int n_urls   = argc - optind;
 
   *valid_servers = 0;
 
-  for (int i = optind; i < argc; i++) {
-    double offset = 0.0;
-    double rtt = 0.0;
-    int polls_done = 0;
+  // Most reliable = least jitter seen last round; before the first round
+  // there is no data, so start with the first URL. A strictly lower jitter
+  // elsewhere wins, so the primary moves to the better server.
+  int first = 0;
+  for (int i = 1; i < n_urls; i++)
+    if (server_jitter[i] >= 0 && (server_jitter[first] < 0 || server_jitter[i] < server_jitter[first]))
+      first = i;
 
-    if (bisect(argv[i], precision, &offset, &rtt, &polls_done) < 0)
+  // Full bisection on the least-jitter server that responds; on failure
+  // fall back to the others in command-line order, skipping known failures
+  int best = -1;
+  double rtt = 0.0, jitter = 0.0;
+  long long tick = 0, res = 0;
+
+  for (int k = 0; k < n_urls && best < 0; k++) {
+    int i = (first + k) % n_urls;
+    if (k > 0 && server_jitter[i] < 0) continue;
+    if (bisect(urls[i], precision, avgtime, &rtt, &res, &jitter, &tick) < 0)
       continue;
-
-    if (sanity_mode && dabs(offset) > MAX_OFFSET) {
+    if (sanity_mode && dabs(*avgtime) > MAX_OFFSET) {
       if (verbose)
-        print_log(0, "%-25s | Offset exceeds %ld s, ignored", argv[i], MAX_OFFSET);
+        print_log(0, "%-25s | Offset exceeds %ld s, ignored", urls[i], MAX_OFFSET);
       continue;
     }
-
-    // The offset uncertainty is the last bisection step
-    long long res = NS_SEC >> polls_done;
-
-    if (verbose) print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Resolution: %lld ms",
-                            argv[i], to_ms(offset), to_ms(rtt), to_ms((double)res / NS_SEC));
-    samples[valid_samples].url = argv[i];
-    samples[valid_samples].offset = offset;
-    samples[valid_samples].rtt = rtt;
-    samples[valid_samples].resolution = res;
-    valid_samples++;
+    best = i;
   }
 
-  if (valid_samples == 0) {
+  if (best < 0) {
     print_log(1, "No suitable servers available");
     return -1;
   }
 
-  // Use median resolution so one noisy server doesn't skew the measurement
-  double tmp[MAX_URLS];
-  for (int j = 0; j < valid_samples; j++)
-    tmp[j] = (double)samples[j].resolution;
-  insert_sort(tmp, valid_samples);
-  *resolution = (long long)tmp[valid_samples / 2];
+  if (verbose)
+    print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
+      urls[best], to_ms(*avgtime), to_ms(rtt), to_ms(jitter), to_ms((double)res / NS_SEC));
+  server_jitter[best] = jitter;
+  *resolution = res;
+  *min_rtt = rtt;
+  *valid_servers = 1;
 
-  // The lowest RTT is the most accurate server
-  *min_rtt = samples[0].rtt;
-  for (int j = 1; j < valid_samples; j++)
-    if (samples[j].rtt < *min_rtt) *min_rtt = samples[j].rtt;
+  // The window scales with the primary's resolution, but never below the
+  // primary's RTT; above 0.5 s the two probes coincide modulo 1 s and the
+  // flip test degenerates, so clamp below that
+  long long window = 3 * res;
+  long long rtt_floor = (long long)(rtt * NS_SEC);
+  if (window < rtt_floor) window = rtt_floor;
+  if (window >= NS_SEC / 2) window = NS_SEC / 2 - 1;
 
-  int used = 0;
-  if (calculate_offset(samples, valid_samples, avgtime, &used) < 0) {
-    print_log(1, "No servers passed RTT quality and consensus filters");
-    return -1;
+  bool disagree = false;
+  for (int i = 0; i < n_urls; i++) {
+    if (i == best) continue;
+
+    double srtt = 0.0, sjit = 0.0;
+    int rc = sanity_check(urls[i], tick, window, &srtt, &sjit);
+    disagree |= rc > 0;
+    if (rc != 0) {
+      server_jitter[i] = -1;
+      continue;
+    }
+    server_jitter[i] = sjit;
+
+    if (verbose)
+      print_log(0, "%-25s | Sanity ok (within %lld ms) | RTT: %lld ms | Jitter: %lld ms",
+        urls[i], to_ms((double)window / NS_SEC), to_ms(srtt), to_ms(sjit));
+    (*valid_servers)++;
+    if (srtt < *min_rtt) *min_rtt = srtt;
   }
 
-  // Only servers that survived the consensus filter count as valid
-  *valid_servers = used;
+  // Unreachable peers alone do not trigger this; one that answered and
+  // disagreed does. Neither does a noisy primary alone: only when its
+  // jitter degraded the resolution beyond the target precision is the single
+  // measurement not trusted.
+  if ((disagree && *valid_servers == 1) || res > (NS_SEC >> precision)) {
+    print_log(1, "No server confirms %s, measuring all servers", urls[best]);
+    consensus_fallback(urls, n_urls, precision, best, avgtime, resolution,
+      min_rtt, valid_servers);
+  }
+
+  // Servers that agree with the primary share its offset, so *avgtime is the
+  // primary's unless the fallback above replaced it
   return 0;
 }
 

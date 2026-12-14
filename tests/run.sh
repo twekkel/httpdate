@@ -36,7 +36,12 @@ expect() {
   name=$1; max=$2; out=$3; shift 3
   off=$(offset_ms "$out"); ok=1
   [ -n "$off" ] && [ "$(abs "$off")" -le "$max" ] || ok=0
-  for pat in "$@"; do grep -q "$pat" "$out" || ok=0; done
+  for pat in "$@"; do
+    case $pat in
+      '!'*) grep -q "${pat#!}" "$out" && ok=0 ;;   # !pat: must NOT appear
+      *)    grep -q "$pat" "$out" || ok=0 ;;
+    esac
+  done
   if [ "$ok" = 1 ]; then PASS=$((PASS+1)); echo "ok   - $name (offset ${off} ms)"
   else FAIL=$((FAIL+1)); echo "FAIL - $name (offset '${off}' ms, want |off| <= $max)"
     tail -8 "$out" | sed 's/^/       /'; fi
@@ -62,7 +67,7 @@ timeout 90 $BIN -d $G0 >/tmp/t1.out 2>&1
 expect "single good server" 125 /tmp/t1.out
 
 timeout 90 $BIN -d $G0 $G1 $JU >/tmp/t2.out 2>&1
-expect "three servers incl. jitter peer" 125 /tmp/t2.out "Sanity ok"
+expect "three servers incl. jitter peer" 125 /tmp/t2.out "Sanity ok" "!measuring all servers"
 
 timeout 90 $BIN -d $G0 $G1 >/tmp/t3.out 2>&1
 expect "two good servers" 125 /tmp/t3.out "Sanity ok"
@@ -80,7 +85,7 @@ timeout 90 $BIN -d -p 9 $AL $G0 $G1 >/tmp/t9.out 2>&1
 expect "jittery primary at -p 9, jitter floors resolution" 250 /tmp/t9.out "measuring all servers"
 
 timeout 90 $BIN -d $JU $G0 >/tmp/t10.out 2>&1
-expect "jittery server as primary" 125 /tmp/t10.out
+expect "jittery server as primary, no spurious fallback" 125 /tmp/t10.out "!measuring all servers"
 
 timeout 90 $BIN -d $G0 $SP $JU >/tmp/t11.out 2>&1
 expect "jitter/spike on bracket-validated peers" 125 /tmp/t11.out

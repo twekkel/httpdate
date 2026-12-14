@@ -81,11 +81,16 @@ struct sample { double t, offset; long long res; };
 static struct sample hist[MAX_URLS][HISTORY_LEN];
 static int hist_n[MAX_URLS];
 
+// Drift estimate from the primary's regression slope (valid with >= 2 samples)
+static double drift_slope = 0.0;
+static bool drift_slope_valid = false;
+
 // A clock step invalidates all stored offsets: they were measured against
 // the old clock. Slews are gradual: shift the stored samples by what was
 // applied instead (done in update_clock).
 static void history_clear_all(void) {
   memset(hist_n, 0, sizeof hist_n);
+  drift_slope_valid = false;
 }
 
 static double now_s(void) {
@@ -95,8 +100,10 @@ static double now_s(void) {
 }
 
 // Record one measurement of server i and return the history-based
-// regression offset at the newest sample
-static void history_push(int i, double offset, long long res, double *est_offset) {
+// regression offset at the newest sample, plus the regression slope
+// (offset change per second = the clock's fractional frequency)
+static void history_push(int i, double offset, long long res,
+  double *est_offset, double *est_slope) {
   struct sample *h = hist[i];
   if (hist_n[i] == HISTORY_LEN)
     memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
@@ -105,7 +112,7 @@ static void history_push(int i, double offset, long long res, double *est_offset
   h[hist_n[i] - 1] = (struct sample){ now_s(), offset, res };
 
   int n = hist_n[i];
-  double est = h[n - 1].offset;
+  double est = h[n - 1].offset, slope = 0.0;
   if (n >= 2) {
     double mt = 0.0, mo = 0.0;
     for (int j = 0; j < n; j++) { mt += h[j].t; mo += h[j].offset; }
@@ -115,9 +122,13 @@ static void history_push(int i, double offset, long long res, double *est_offset
       cov += (h[j].t - mt) * (h[j].offset - mo);
       var += (h[j].t - mt) * (h[j].t - mt);
     }
-    if (var > 0.0) est = mo + (cov / var) * (h[n - 1].t - mt);
+    if (var > 0.0) {
+      slope = cov / var;
+      est = mo + slope * (h[n - 1].t - mt);
+    }
   }
   *est_offset = est;
+  *est_slope = slope;
 }
 
 // Record a jitter measurement: the last value for this round, and the
@@ -788,9 +799,11 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
 
   if (daemon_mode && is_drift_mode()) {
     if (starttime) {
-      // Calculate systematic clock drift
+      // Calculate systematic clock drift: prefer the regression slope over
+      // the primary's sample history (raw offsets, so unaffected by the /2
+      // damping above); fall back to offset/elapsed with a single sample
       double elapsed = (double)(time(NULL) - starttime);
-      double drift = avgtime / elapsed;
+      double drift = drift_slope_valid ? drift_slope : avgtime / elapsed;
       print_log(0, "Drift %.2f PPM, %.2f s/day", drift * 1e6, drift * 86400);
 
       // Adjust the clock frequency, weighted by elapsed time
@@ -1047,8 +1060,8 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
     if (i == best || measure(urls[i], precision, &ts, &j, &tick) < 0)
       continue;
     jitter_note(i, j);
-    double eo;
-    history_push(i, ts.offset, ts.resolution, &eo);
+    double eo, sl;
+    history_push(i, ts.offset, ts.resolution, &eo, &sl);
     ts.offset = eo;
     samples[n++] = ts;
   }
@@ -1113,7 +1126,10 @@ static int poll_servers(int argc, char *argv[], int precision,
   jitter_note(best, jitter);
   // Smooth the primary's offset over its sample history
   *avgtime = ts.offset;
-  history_push(best, *avgtime, ts.resolution, avgtime);
+  history_push(best, *avgtime, ts.resolution, avgtime, &drift_slope);
+  // Trust the slope only when this round's bisect ran to full precision:
+  // a jitter-floored sample can be spike-corrupted and would skew the slope
+  drift_slope_valid = hist_n[best] >= 2 && ts.resolution <= (NS_SEC >> precision);
   *resolution = ts.resolution;
   *min_rtt = ts.rtt;
   *valid_servers = 1;

@@ -110,14 +110,23 @@ static long long offset_sec(const char *remotetime, time_t local_sec) {
 }
 
 static int set_clock(double timedelta) {
-  struct timespec now;
+  struct timespec now, d;
   char   buffer[32] = {0};
 
-  clock_gettime(CLOCK_REALTIME, &now);
-  timedelta += ((double)now.tv_sec + (double)now.tv_nsec * 1e-9);
+  // Split the delta into whole seconds and nanoseconds and add it in
+  // integer arithmetic: folding it into the epoch as a double loses
+  // sub-microsecond precision and can round tv_nsec to exactly 1e9,
+  // which clock_settime rejects with EINVAL
+  d.tv_sec  = (time_t)timedelta;
+  d.tv_nsec = (long)((timedelta - (double)d.tv_sec) * 1e9);
+  if (d.tv_nsec < 0) { d.tv_nsec += NS_SEC; d.tv_sec--; }
+  if (d.tv_nsec >= NS_SEC) { d.tv_nsec -= NS_SEC; d.tv_sec++; }
 
-  now.tv_sec  = (time_t)timedelta;
-  now.tv_nsec = (long)((timedelta - (double)now.tv_sec) * 1e9);
+  clock_gettime(CLOCK_REALTIME, &now);
+  now.tv_sec  += d.tv_sec;
+  now.tv_nsec += d.tv_nsec;
+  if (now.tv_nsec >= NS_SEC) { now.tv_nsec -= NS_SEC; now.tv_sec++; }
+  if (now.tv_nsec < 0)          { now.tv_nsec += NS_SEC; now.tv_sec--; }
 
   int ret = clock_settime(CLOCK_REALTIME, &now);
 
@@ -511,17 +520,26 @@ static void show_help(void) {
 #ifdef WITH_NTP
 // Stop the NTP server child, so it does not outlive this process
 static void stop_ntp_server(void) {
-  if (ntp_pid > 0) {
-    kill((pid_t)ntp_pid, SIGTERM);
+  // Snapshot once: handle_sigchld may set ntp_pid = -1 between the check and
+  // the kill, which would turn this into kill(-1, SIGTERM) -- every process
+  pid_t pid = (pid_t)ntp_pid;
+  if (pid > 0) {
+    kill(pid, SIGTERM);
     // Wait until the child is gone, so UDP port 123 is free again
-    while (waitpid((pid_t)ntp_pid, NULL, 0) < 0 && errno == EINTR);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR);
     ntp_pid = -1;
   }
 }
 
 // On SIGTERM, stop NTP server
 static void handle_signal(int sig) {
+  int saved_errno = errno;
+  sigset_t chld;
+  sigemptyset(&chld);
+  sigaddset(&chld, SIGCHLD);   // keep handle_sigchld from clearing ntp_pid mid-stop
+  sigprocmask(SIG_BLOCK, &chld, NULL);
   stop_ntp_server();
+  errno = saved_errno;
   signal(sig, SIG_DFL);
   raise(sig);
 }
@@ -529,9 +547,11 @@ static void handle_signal(int sig) {
 // Flag the NTP child's exit and main loop logs it
 static void handle_sigchld(int sig) {
   (void)sig;
+  int saved_errno = errno;
   while (waitpid(-1, NULL, WNOHANG) > 0);
   ntp_pid = -1;
   ntp_died = 1;
+  errno = saved_errno;
 }
 #endif
 

@@ -15,7 +15,8 @@ JU=http://127.0.0.1:8943   # jitter 0-50 ms
 SP=http://127.0.0.1:8944   # random 200-250 ms spikes
 BC=http://127.0.0.1:8945   # Date shifted +5 s
 HG=http://127.0.0.1:8946   # hangs, never responds
-P0=8941; P1=8942; P2=8943; P3=8944; P4=8945; P5=8946
+AL=http://127.0.0.1:8947   # alternating 20/240 ms, guaranteed jitter
+P0=8941; P1=8942; P2=8943; P3=8944; P4=8945; P5=8946; P6=8947
 
 cleanup() {
   for p in $PIDS; do kill "$p" 2>/dev/null; done
@@ -46,10 +47,10 @@ expect_fail() { # expect_fail <name> <outfile> <grep>
   else FAIL=$((FAIL+1)); echo "FAIL - $1 (wanted '$3')"; tail -8 "$2" | sed 's/^/       /'; fi
 }
 
-start good $P0; start good $P1; start jitter $P2; start spike $P3; start badclock $P4
+start good $P0; start good $P1; start jitter $P2; start spike $P3; start badclock $P4; start alt $P6
 
 # wait until all started servers answer (or give up after ~5 s)
-for p in $P0 $P1 $P2 $P3 $P4; do
+for p in $P0 $P1 $P2 $P3 $P4 $P6; do
   i=0
   while [ $i -lt 25 ]; do
     curl -sI --max-time 1 "http://127.0.0.1:$p" >/dev/null 2>&1 && break
@@ -66,8 +67,8 @@ expect "three servers incl. jitter peer" 125 /tmp/t2.out "Sanity ok"
 timeout 90 $BIN -d $G0 $G1 >/tmp/t3.out 2>&1
 expect "two good servers" 125 /tmp/t3.out "Sanity ok"
 
-timeout 90 $BIN -d $SP $G0 $G1 >/tmp/t4.out 2>&1
-expect "spiky server as primary -> fallback" 125 /tmp/t4.out "measuring all servers"
+timeout 90 $BIN -d $AL $G0 $G1 >/tmp/t4.out 2>&1
+expect "jittery server as primary -> fallback" 125 /tmp/t4.out "measuring all servers"
 
 timeout 90 $BIN -d $BC $G0 $G1 >/tmp/t5.out 2>&1
 expect "bad clock (+5 s) as primary -> rejected" 125 /tmp/t5.out "Dropping outlier"
@@ -75,11 +76,14 @@ expect "bad clock (+5 s) as primary -> rejected" 125 /tmp/t5.out "Dropping outli
 timeout 90 $BIN -d $G0 $G1 $BC >/tmp/t6.out 2>&1
 expect "bad clock as peer -> rejected" 125 /tmp/t6.out "sanity check failed"
 
-timeout 90 $BIN -d -p 9 $SP $G0 $G1 >/tmp/t9.out 2>&1
-expect "spiky primary at -p 9, jitter floors resolution" 250 /tmp/t9.out "measuring all servers"
+timeout 90 $BIN -d -p 9 $AL $G0 $G1 >/tmp/t9.out 2>&1
+expect "jittery primary at -p 9, jitter floors resolution" 250 /tmp/t9.out "measuring all servers"
 
 timeout 90 $BIN -d $JU $G0 >/tmp/t10.out 2>&1
 expect "jittery server as primary" 125 /tmp/t10.out
+
+timeout 90 $BIN -d $G0 $SP $JU >/tmp/t11.out 2>&1
+expect "jitter/spike on bracket-validated peers" 125 /tmp/t11.out
 
 start hang $P5
 timeout 90 $BIN -d $HG $G0 >/tmp/t7.out 2>&1

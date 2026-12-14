@@ -4,6 +4,8 @@
 #   good     - correct Date, no delay
 #   jitter   - correct Date, random 0-50 ms delay
 #   spike    - correct Date, 35% of requests delayed 200-250 ms
+#   alt      - correct Date, alternating 20 ms / 240 ms delay (guaranteed
+#              ~220 ms jitter in every bisection, for deterministic tests)
 #   delay    - correct Date, constant 300 ms delay
 #   badclock - Date shifted +5 s, no delay
 #   hang     - accepts the connection, never responds (client timeout)
@@ -14,13 +16,18 @@ import http.server, time, random, email.utils, sys
 MODE = sys.argv[1]
 PORT = int(sys.argv[2])
 
+COUNT = [0]
+
 class H(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         if MODE == "hang":
             time.sleep(30)
             return
         t = time.time() + (5.0 if MODE == "badclock" else 0.0)
-        if MODE == "spike" and random.random() < 0.35:
+        if MODE == "alt":
+            COUNT[0] += 1
+            time.sleep(0.24 if COUNT[0] % 2 == 0 else 0.02)
+        elif MODE == "spike" and random.random() < 0.35:
             time.sleep(0.2 + random.random() * 0.05)
         elif MODE == "jitter":
             time.sleep(random.random() * 0.05)

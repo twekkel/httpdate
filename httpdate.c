@@ -82,6 +82,10 @@ struct timesample {
   long long resolution;
 };
 
+static inline long long min_ll(long long a, long long b) { return a < b ? a : b; }
+static inline long long max_ll(long long a, long long b) { return a > b ? a : b; }
+static inline double min_d(double a, double b) { return a < b ? a : b; }
+
 static inline bool is_slew_mode(void) {
   return sync_mode == SYNC_MODE_ADJUST || sync_mode == SYNC_MODE_DRIFT;
 }
@@ -337,8 +341,8 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
       session_close(&s);
       return -1;
     }
-    if (rtt_ns < min_ns) min_ns = rtt_ns;
-    if (rtt_ns > max_ns) max_ns = rtt_ns;
+    min_ns = min_ll(min_ns, rtt_ns);
+    max_ns = max_ll(max_ns, rtt_ns);
     total_ns += rtt_ns;
 
     nap >>= 1;
@@ -398,8 +402,8 @@ static int sanity_check(const char *url, long long tick, long long window,
     w[k] = ((tick + (k ? window : -window)) % NS_SEC + NS_SEC) % NS_SEC;
     if (poll_at(&s, w[k], min_ns, &bit[k], &rtt_ns) < 0)
       goto done;
-    if (rtt_ns < min_ns) min_ns = rtt_ns;
-    if (rtt_ns > max_ns) max_ns = rtt_ns;
+    min_ns = min_ll(min_ns, rtt_ns);
+    max_ns = max_ll(max_ns, rtt_ns);
     total_ns += rtt_ns;
   }
 
@@ -952,7 +956,7 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
     if (sanity_mode && dabs(o) > MAX_OFFSET)
       continue;
     server_jitter[i] = j;
-    if (sres > max_res) max_res = sres;
+    max_res = max_ll(max_res, sres);
     samples[n++] = (struct timesample){ urls[i], o, r, sres };
   }
   if (n < 2) return;   // nobody else measurable: keep the primary
@@ -964,7 +968,7 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
   *resolution    = max_res;   // conservative: the coarsest server
   *min_rtt       = samples[0].rtt;
   for (int j = 1; j < n; j++)
-    if (samples[j].rtt < *min_rtt) *min_rtt = samples[j].rtt;
+    *min_rtt = min_d(*min_rtt, samples[j].rtt);
   *valid_servers = used;
 }
 
@@ -1044,7 +1048,7 @@ static int poll_servers(int argc, char *argv[], int precision,
       print_log(0, "%-25s | Sanity ok (within %lld ms) | RTT: %lld ms | Jitter: %lld ms",
         urls[i], to_ms((double)window / NS_SEC), to_ms(srtt), to_ms(sjit));
     (*valid_servers)++;
-    if (srtt < *min_rtt) *min_rtt = srtt;
+    *min_rtt = min_d(*min_rtt, srtt);
   }
 
   // Unreachable peers alone do not trigger this; one that answered and
@@ -1062,18 +1066,24 @@ static int poll_servers(int argc, char *argv[], int precision,
   return 0;
 }
 
+static void cleanup_and_exit(int code) {
+  curl_global_cleanup();
+  exit(code);
+}
+
 int main(int argc, char *argv[]) {
   int interval  = DEFAULT_MIN_SLEEP;
   int precision = parse_args(argc, argv);
 
   start_run_mode();
-  curl_global_init(CURL_GLOBAL_DEFAULT);
-
-#ifdef WITH_NTP
-  if (ntp_server && start_ntp_server() < 0) {
-    curl_global_cleanup();
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    print_log(1, "curl_global_init failed");
     exit(1);
   }
+
+#ifdef WITH_NTP
+  if (ntp_server && start_ntp_server() < 0)
+    cleanup_and_exit(1);
 #endif
 
   confirm_startup();
@@ -1099,10 +1109,8 @@ int main(int argc, char *argv[]) {
     write_httpdate_metrics(avgtime, resolution, rtt, valid_servers);
 #endif
 
-    if (next < 0 && !daemon_mode) {
-      curl_global_cleanup();
-      exit(1);
-    }
+    if (next < 0 && !daemon_mode)
+      cleanup_and_exit(1);
     if (next >= 0)
       interval = next;
 
@@ -1110,6 +1118,5 @@ int main(int argc, char *argv[]) {
       sleep(1 << interval);
   } while (daemon_mode);
 
-  curl_global_cleanup();
-  return 0;
+  cleanup_and_exit(0);
 }

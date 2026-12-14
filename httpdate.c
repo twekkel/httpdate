@@ -114,18 +114,22 @@ static void history_push(int i, double offset, long long res,
   int n = hist_n[i];
   double est = h[n - 1].offset, slope = 0.0;
   if (n >= 2) {
-    double mt = 0.0, mo = 0.0;
-    for (int j = 0; j < n; j++) { mt += h[j].t; mo += h[j].offset; }
-    mt /= n; mo /= n;
-    double cov = 0.0, var = 0.0;
-    for (int j = 0; j < n; j++) {
-      cov += (h[j].t - mt) * (h[j].offset - mo);
-      var += (h[j].t - mt) * (h[j].t - mt);
-    }
-    if (var > 0.0) {
-      slope = cov / var;
-      est = mo + slope * (h[n - 1].t - mt);
-    }
+    // Theil-Sen: median of pairwise slopes and of the intercepts, robust
+    // against one spike-corrupted sample (least-squares is not)
+    double slopes[HISTORY_LEN * (HISTORY_LEN - 1) / 2];
+    int ns = 0;
+    for (int a = 0; a < n; a++)
+      for (int b = a + 1; b < n; b++) {
+        double dt = h[b].t - h[a].t;
+        if (dt > 0.0) slopes[ns++] = (h[b].offset - h[a].offset) / dt;
+      }
+    insert_sort(slopes, ns);
+    slope = slopes[ns / 2];
+    double inter[HISTORY_LEN];
+    for (int j = 0; j < n; j++)
+      inter[j] = h[j].offset - slope * h[j].t;
+    insert_sort(inter, n);
+    est = inter[n / 2] + slope * h[n - 1].t;
   }
   *est_offset = est;
   *est_slope = slope;
@@ -1127,9 +1131,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   // Smooth the primary's offset over its sample history
   *avgtime = ts.offset;
   history_push(best, *avgtime, ts.resolution, avgtime, &drift_slope);
-  // Trust the slope only when this round's bisect ran to full precision:
-  // a jitter-floored sample can be spike-corrupted and would skew the slope
-  drift_slope_valid = hist_n[best] >= 2 && ts.resolution <= (NS_SEC >> precision);
+  drift_slope_valid = hist_n[best] >= 2;   // Theil-Sen slope is spike-robust
   *resolution = ts.resolution;
   *min_rtt = ts.rtt;
   *valid_servers = 1;

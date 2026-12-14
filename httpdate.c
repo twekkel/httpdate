@@ -69,7 +69,17 @@ static const char *proxy = NULL;
 static const char *metrics_dir = NULL;   // -M: Prometheus metrics directory
 static int verbose       = 0;
 static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
-static double server_jitter[MAX_URLS];   // last RTT spread per URL; <0 = failed
+static double server_jitter[MAX_URLS];     // last RTT spread per URL; <0 = failed
+static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 = unknown
+
+// Record a jitter measurement: the last value for this round, and the
+// minimum across rounds for ranking -- a server with one clean round keeps
+// its good rank through later spikes
+static void jitter_note(int i, double j) {
+  server_jitter[i] = j;
+  if (server_minjitter[i] < 0 || j < server_minjitter[i])
+    server_minjitter[i] = j;
+}
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
 static volatile sig_atomic_t ntp_died = 0;   // set when the NTP child exits
@@ -965,7 +975,7 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
       continue;
     if (sanity_mode && dabs(o) > MAX_OFFSET)
       continue;
-    server_jitter[i] = j;
+    jitter_note(i, j);
     samples[n++] = (struct timesample){ urls[i], o, r, sres };
   }
   if (n < 2) return;   // nobody else measurable: keep the primary
@@ -993,12 +1003,13 @@ static int poll_servers(int argc, char *argv[], int precision,
 
   *valid_servers = 0;
 
-  // Most reliable = least jitter seen last round; before the first round
-  // there is no data, so start with the first URL. A strictly lower jitter
-  // elsewhere wins, so the primary moves to the better server.
+  // Most reliable = least jitter seen across rounds; before the first
+  // round there is no data, so start with the first URL. A strictly lower
+  // min-jitter elsewhere wins, so the primary moves to the better server.
   int first = 0;
   for (int i = 1; i < n_urls; i++)
-    if (server_jitter[i] >= 0 && (server_jitter[first] < 0 || server_jitter[i] < server_jitter[first]))
+    if (server_minjitter[i] >= 0 &&
+        (server_minjitter[first] < 0 || server_minjitter[i] < server_minjitter[first]))
       first = i;
 
   // Full bisection on the least-jitter server that responds; on failure
@@ -1028,7 +1039,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   if (verbose)
     print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
       urls[best], to_ms(*avgtime), to_ms(rtt), to_ms(jitter), to_ms((double)res / NS_SEC));
-  server_jitter[best] = jitter;
+  jitter_note(best, jitter);
   *resolution = res;
   *min_rtt = rtt;
   *valid_servers = 1;
@@ -1053,7 +1064,7 @@ static int poll_servers(int argc, char *argv[], int precision,
       server_jitter[i] = -1;
       continue;
     }
-    server_jitter[i] = sjit;
+    jitter_note(i, sjit);
 
     if (verbose)
       print_log(0, "%-25s | Sanity ok (within %lld ms) | RTT: %lld ms | Jitter: %lld ms",
@@ -1086,6 +1097,9 @@ static void cleanup_and_exit(int code) {
 int main(int argc, char *argv[]) {
   int interval  = DEFAULT_MIN_SLEEP;
   int precision = parse_args(argc, argv);
+
+  for (int i = 0; i < MAX_URLS; i++)
+    server_minjitter[i] = -1;   // unknown until first measured
 
   start_run_mode();
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {

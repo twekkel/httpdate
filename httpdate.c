@@ -776,7 +776,7 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
 
   // Increase interval when avgtime is within measurement uncertainty
   if (dabs(avgtime) <= threshold) {
-    if (verbose)
+    if (verbose || !daemon_mode)   // same visibility as the "Offset:" line above
       print_log(0, "Offset %lld ms within resolution %lld ms, no adjustment",
         to_ms(avgtime), to_ms((double)resolution / NS_SEC));
     return interval < DEFAULT_MAX_SLEEP ? interval + 1 : interval;

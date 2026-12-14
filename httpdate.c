@@ -451,12 +451,18 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
 
   // Drop samples more than 3 MADs away from the median. With exactly
   // agreeing samples MAD is 0 and the threshold would drop valid samples,
-  // so floor it at the median resolution
+  // so floor it at the median resolution (median in ns, converted once)
   double threshold = 3.0 * mad;
+  long long res[MAX_URLS];
   for (int j = 0; j < valid_samples; j++)
-    tmp[j] = (double)samples[j].resolution;
-  insert_sort(tmp, valid_samples);
-  double res_floor = tmp[valid_samples / 2] / NS_SEC;
+    res[j] = samples[j].resolution;
+  for (int j = 1; j < valid_samples; j++) {
+    long long k = res[j];
+    int i = j - 1;
+    while (i >= 0 && res[i] > k) { res[i + 1] = res[i]; i--; }
+    res[i + 1] = k;
+  }
+  double res_floor = (double)res[valid_samples / 2] / NS_SEC;
   if (threshold < res_floor) threshold = res_floor;
 
   double weighted_sum = 0.0;

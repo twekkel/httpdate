@@ -363,13 +363,15 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
   return 0;
 }
 
-// Validate a server against the primary tick with two bracket polls at
-// tick -/+ window: the second-boundary bit must flip between them (a second
-// wrap adds +1 to both local and remote, cancelling the flip).
+// Validate a server against the primary with two bracket polls at
+// tick -/+ window. The second-boundary bit must flip between them (a second
+// wrap adds +1 to both local and remote, cancelling the flip), and the
+// absolute bit must match the primary's whole-second offset within 1 s --
+// the flip difference alone is blind to constant whole-second errors.
 // Returns 0 if the server agrees (filling avg RTT and jitter), 1 if it
 // answered but disagrees, -1 if it could not be measured.
 static int sanity_check(const char *url, long long tick, long long window,
-  double *rtt, double *jitter) {
+  double prim_offset, double *rtt, double *jitter) {
   struct session s;
   long long rtt_ns, min_ns, max_ns, total_ns = 0, bit[2], w[2];
   int ret = -1;
@@ -390,15 +392,18 @@ static int sanity_check(const char *url, long long tick, long long window,
     print_log(0, "%-25s sanity: %09lli / %09lli => %lld / %lld",
       url, w[0], w[1], bit[0], bit[1]);
 
-  if (bit[1] - bit[0] != (w[1] < w[0])) {
-    *rtt    = (double)total_ns / 2.0 * 1e-9;
-    *jitter = (double)(max_ns - min_ns) * 1e-9;
-    ret = 0;
-  } else {
+  // nearest integer without libm: llround needs -lm, which we don't link
+  long long expect = (long long)(prim_offset + (prim_offset >= 0 ? 0.5 : -0.5));
+  if (bit[1] - bit[0] != (w[1] < w[0]) ||
+      llabs(bit[0] - expect) > 1 || llabs(bit[1] - expect) > 1) {
     ret = 1;
     if (verbose)
       print_log(0, "%-25s | sanity check failed: tick outside +/- %lld ms window",
         url, to_ms((double)window / NS_SEC));
+  } else {
+    *rtt    = (double)total_ns / 2.0 * 1e-9;
+    *jitter = (double)(max_ns - min_ns) * 1e-9;
+    ret = 0;
   }
 
 done:
@@ -988,7 +993,7 @@ static int poll_servers(int argc, char *argv[], int precision,
     if (i == best) continue;
 
     double srtt = 0.0, sjit = 0.0;
-    int rc = sanity_check(urls[i], tick, window, &srtt, &sjit);
+    int rc = sanity_check(urls[i], tick, window, *avgtime, &srtt, &sjit);
     disagree |= rc > 0;
     if (rc != 0) {
       server_jitter[i] = -1;

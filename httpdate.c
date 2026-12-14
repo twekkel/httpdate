@@ -94,10 +94,9 @@ static double now_s(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec / NS_SEC;
 }
 
-// Record one measurement of server i and return the history-based estimate:
-// regression offset at the newest sample, and its uncertainty width in ns
-static void history_push(int i, double offset, long long res,
-  double *est_offset, long long *est_res) {
+// Record one measurement of server i and return the history-based
+// regression offset at the newest sample
+static void history_push(int i, double offset, long long res, double *est_offset) {
   struct sample *h = hist[i];
   if (hist_n[i] == HISTORY_LEN)
     memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
@@ -119,7 +118,6 @@ static void history_push(int i, double offset, long long res,
     if (var > 0.0) est = mo + (cov / var) * (h[n - 1].t - mt);
   }
   *est_offset = est;
-  *est_res = res;
 }
 
 // Record a jitter measurement: the last value for this round, and the
@@ -1020,6 +1018,21 @@ static void confirm_startup(void) {
 // degraded the resolution): bisect the other servers too and combine all
 // independent offsets with the median/MAD consensus. The primary's
 // measurement is reused, not repeated.
+// Full bisection of one server into a timesample, applying the MAX_OFFSET
+// sanity limit. Returns 0 on success (and the RTT jitter), -1 on failure.
+static int measure(const char *url, int precision, struct timesample *s,
+  double *jitter, long long *tick) {
+  if (bisect(url, precision, &s->offset, &s->rtt, &s->resolution, jitter, tick) < 0)
+    return -1;
+  if (sanity_mode && dabs(s->offset) > MAX_OFFSET) {
+    if (verbose)
+      print_log(0, "%-25s | Offset exceeds %ld s, ignored", url, MAX_OFFSET);
+    return -1;
+  }
+  s->url = url;
+  return 0;
+}
+
 static void consensus_fallback(char **urls, int n_urls, int precision, int best,
   double *avgtime, long long *resolution, double *min_rtt, int *valid_servers) {
   struct timesample samples[MAX_URLS];
@@ -1028,17 +1041,16 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
   samples[n++] = (struct timesample){ urls[best], *avgtime, *min_rtt, *resolution };
 
   for (int i = 0; i < n_urls; i++) {
-    double o, r, j;
-    long long tick, sres;
-    if (i == best || bisect(urls[i], precision, &o, &r, &sres, &j, &tick) < 0)
-      continue;
-    if (sanity_mode && dabs(o) > MAX_OFFSET)
+    struct timesample ts;
+    double j;
+    long long tick;
+    if (i == best || measure(urls[i], precision, &ts, &j, &tick) < 0)
       continue;
     jitter_note(i, j);
     double eo;
-    long long eres;
-    history_push(i, o, sres, &eo, &eres);
-    samples[n++] = (struct timesample){ urls[i], eo, r, eres };
+    history_push(i, ts.offset, ts.resolution, &eo);
+    ts.offset = eo;
+    samples[n++] = ts;
   }
   if (n < 2) return;   // nobody else measurable: keep the primary
 
@@ -1077,19 +1089,15 @@ static int poll_servers(int argc, char *argv[], int precision,
   // Full bisection on the least-jitter server that responds; on failure
   // fall back to the others in command-line order, skipping known failures
   int best = -1;
-  double rtt = 0.0, jitter = 0.0;
-  long long tick = 0, res = 0;
+  struct timesample ts = {0};
+  double jitter = 0.0;
+  long long tick = 0;
 
   for (int k = 0; k < n_urls && best < 0; k++) {
     int i = (first + k) % n_urls;
     if (k > 0 && server_jitter[i] < 0) continue;
-    if (bisect(urls[i], precision, avgtime, &rtt, &res, &jitter, &tick) < 0)
+    if (measure(urls[i], precision, &ts, &jitter, &tick) < 0)
       continue;
-    if (sanity_mode && dabs(*avgtime) > MAX_OFFSET) {
-      if (verbose)
-        print_log(0, "%-25s | Offset exceeds %ld s, ignored", urls[i], MAX_OFFSET);
-      continue;
-    }
     best = i;
   }
 
@@ -1100,23 +1108,21 @@ static int poll_servers(int argc, char *argv[], int precision,
 
   if (verbose)
     print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
-      urls[best], to_ms(*avgtime), to_ms(rtt), to_ms(jitter), to_ms((double)res / NS_SEC));
+      urls[best], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
+      to_ms((double)ts.resolution / NS_SEC));
   jitter_note(best, jitter);
   // Smooth the primary's offset over its sample history
-  double est;
-  long long eres;
-  history_push(best, *avgtime, res, &est, &eres);
-  *avgtime = est;
-  if (eres > res) res = eres;
-  *resolution = res;
-  *min_rtt = rtt;
+  *avgtime = ts.offset;
+  history_push(best, *avgtime, ts.resolution, avgtime);
+  *resolution = ts.resolution;
+  *min_rtt = ts.rtt;
   *valid_servers = 1;
 
   // The window scales with the primary's resolution, but never below the
   // primary's RTT; above 0.5 s the two probes coincide modulo 1 s and the
   // flip test degenerates, so clamp below that
-  long long window = 3 * res;
-  long long rtt_floor = (long long)(rtt * NS_SEC);
+  long long window = 3 * ts.resolution;
+  long long rtt_floor = (long long)(ts.rtt * NS_SEC);
   if (window < rtt_floor) window = rtt_floor;
   bool window_clamped = window >= NS_SEC / 2;
   if (window_clamped) window = NS_SEC / 2 - 1;

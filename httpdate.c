@@ -411,9 +411,12 @@ static int sanity_check(const char *url, long long tick, long long window,
     print_log(0, "%-25s sanity: %09lli / %09lli => %lld / %lld",
       url, w[0], w[1], bit[0], bit[1]);
 
-  // nearest integer without libm: llround needs -lm, which we don't link
+  // Agree iff the tick lies inside the bracket: bit steps -1 at the tick
+  // and +1 at the 1 s wrap, so across the bracket agree means
+  // bit[1]-bit[0] != (w[1] < w[0]). Plus the absolute whole-second check:
+  // nearest integer without libm (llround needs -lm, which we don't link)
   long long expect = (long long)(prim_offset + (prim_offset >= 0 ? 0.5 : -0.5));
-  if (bit[1] - bit[0] != (w[1] < w[0]) ||
+  if (bit[1] - bit[0] == (w[1] < w[0]) ||
       llabs(bit[0] - expect) > 1 || llabs(bit[1] - expect) > 1) {
     ret = 1;
     if (verbose)

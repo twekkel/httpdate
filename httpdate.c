@@ -423,9 +423,12 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     max_ns = max_ll(max_ns, rtt_ns);
     total_ns += rtt_ns;
 
-    // Halve the step magnitude and keep the sign explicit: right-shifting a
-    // negative long long is implementation-defined
-    nap = llabs(nap) >> 1;
+    // Halve the step, keeping the direction: right-shifting a negative long
+    // long is implementation-defined, so halve the magnitude and reapply
+    // the sign explicitly -- dropping it would bounce the walk away from the
+    // boundary after the first flip
+    long long half = llabs(nap) >> 1;
+    nap = nap < 0 ? -half : half;
     if (polls++ == 0)
       first_offset = sec_offset;
     else if (sec_offset != prev_offset)

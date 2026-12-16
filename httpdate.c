@@ -43,12 +43,12 @@
 #define NS_SEC                  1000000000L
 #define VERSION                 "1.2.0"
 
-// Prometheus metrics (-M) are a build-time feature, like the NTP server
+// Prometheus metrics (-M) are a build-time feature, like the NTP server.
+// -M is always accepted in the optstring so builds without WITH_METRICS can
+// reject it with a clear error; the usage text only shows it when compiled in
 #ifdef WITH_METRICS
-#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  " [-M dir]"
 #else
-#define OPTSTR_METRICS ""
 #define USAGE_METRICS  ""
 #endif
 
@@ -796,7 +796,7 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
     int ret = set_clock(avgtime);
     if (ret == 0) {
       history_clear_all();   // stored offsets were measured against the old clock
-      sanity_mode = true;
+      sanity_mode = true;    // the step proves the clock was wrong; re-arm the sanity check
     }
     starttime = 0;
     return ret < 0 ? -1 : DEFAULT_MIN_SLEEP;
@@ -855,7 +855,7 @@ static void write_httpdate_metrics(double offset, long long resolution,
     strcpy(rtt_s, "NaN");
   }
   write_metrics_file(metrics_dir, "httpdate.prom",
-    "# HELP httpdate_offset_seconds Last measured clock offset (positive: local clock ahead; NaN if the last poll failed).\n"
+    "# HELP httpdate_offset_seconds Last measured clock offset (positive: local clock behind; NaN if the last poll failed).\n"
     "# TYPE httpdate_offset_seconds gauge\n"
     "httpdate_offset_seconds %s\n"
     "# HELP httpdate_resolution_seconds Uncertainty of the last measurement (NaN if the last poll failed).\n"
@@ -892,7 +892,7 @@ static int parse_args(int argc, char *argv[]) {
   };
   int seen = 0;
 
-  while ((param = getopt(argc, argv, "46acdDFhn" OPTSTR_METRICS "p:P:sStvx")) != -1)
+  while ((param = getopt(argc, argv, "46acdDFhnM:p:P:sStvx")) != -1)
     switch(param) {
       case '4':
         seen |= OPT_IPV4;

@@ -1075,7 +1075,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   char **urls = argv + optind;
   int n_urls  = argc - optind;
   struct timesample samples[MAX_URLS] = {0};
-  int valid = 0;
+  int valid_samples = 0;
 
   *valid_servers = 0;
 
@@ -1117,22 +1117,22 @@ static int poll_servers(int argc, char *argv[], int precision,
         to_ms((double)ts.resolution / NS_SEC));
     ts.url = urls[i];
     ts.offset = est;
-    samples[valid++] = ts;
+    samples[valid_samples++] = ts;
   }
 
-  if (valid == 0) {
+  if (valid_samples == 0) {
     print_log(1, "No suitable servers available");
     return -1;
   }
 
   // The lowest RTT is the most accurate server
   *min_rtt = samples[0].rtt;
-  for (int j = 1; j < valid; j++)
+  for (int j = 1; j < valid_samples; j++)
     *min_rtt = min_d(*min_rtt, samples[j].rtt);
 
   int used = 0;
   long long used_res = 0;
-  if (calculate_offset(samples, valid, avgtime, &used, &used_res) < 0) {
+  if (calculate_offset(samples, valid_samples, avgtime, &used, &used_res) < 0) {
     print_log(1, "No servers passed consensus filters");
     return -1;
   }

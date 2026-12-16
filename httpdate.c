@@ -81,13 +81,11 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // Samples farther than this many MADs from the median are outliers
 #define MAD_THRESHOLD 3.0
 
-// Per-server sample history: the offset estimate is a robust regression over
-// the ring, so one spike-corrupted round does not move it. Slot MAX_URLS is
-// the consensus offset of each round, used for the drift estimate.
-#define CONSENSUS_HIST MAX_URLS
+// Consensus-offset history: the estimate is a robust regression over the
+// ring, so one spike-corrupted round does not move it
 struct sample { double t, offset; };
-static struct sample hist[MAX_URLS + 1][HISTORY_LEN];
-static int hist_n[MAX_URLS + 1];
+static struct sample hist[HISTORY_LEN];
+static int hist_n;
 
 // Per-server ring of round jitters: the primary is the server with the
 // lowest median jitter over recent rounds
@@ -103,7 +101,7 @@ static bool drift_slope_valid = false;
 // the old clock. Slews are gradual: shift the stored samples by what was
 // applied instead (done in update_clock).
 static void history_clear_all(void) {
-  memset(hist_n, 0, sizeof hist_n);
+  hist_n = 0;
   drift_slope_valid = false;
 }
 
@@ -122,15 +120,15 @@ static double now_s(void) {
 // meaningful once the Theil-Sen fit is used.
 struct estimate { double offset, slope; };
 
-static struct estimate history_push(int i, double offset) {
-  struct sample *h = hist[i];
-  if (hist_n[i] == HISTORY_LEN)
+static struct estimate history_push(double offset) {
+  struct sample *h = hist;
+  if (hist_n == HISTORY_LEN)
     memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
   else
-    hist_n[i]++;
-  h[hist_n[i] - 1] = (struct sample){ now_s(), offset };
+    hist_n++;
+  h[hist_n - 1] = (struct sample){ now_s(), offset };
 
-  int n = hist_n[i];
+  int n = hist_n;
   double offs[HISTORY_LEN];
   for (int j = 0; j < n; j++)
     offs[j] = h[j].offset;
@@ -185,29 +183,9 @@ static double server_median_jitter(int i) {
   return tmp[n / 2];
 }
 
-// Spread (MAD) of a server's stored offsets around their median: a stable,
-// honest server has a low value even if its absolute offset is nonzero
-static double history_spread(int i) {
-  int n = hist_n[i];
-  if (n == 0) return 0.0;
-  double offs[HISTORY_LEN];
-  for (int j = 0; j < n; j++)
-    offs[j] = hist[i][j].offset;
-  insert_sort(offs, n);
-  double med = offs[n / 2], dev[HISTORY_LEN];
-  for (int j = 0; j < n; j++)
-    dev[j] = dabs(hist[i][j].offset - med);
-  insert_sort(dev, n);
-  return dev[n / 2];
-}
-
-// Primary score: typical jitter plus history spread, both in seconds, so
-// equal weights. -1 if the server has no measurements yet. One lucky quiet
-// round moves the median only marginally, so primacy is not sticky.
+// Primary score: median jitter over recent rounds; -1 if no measurements yet
 static double server_score(int i) {
-  double mj = server_median_jitter(i);
-  if (mj < 0) return -1.0;
-  return mj + history_spread(i);
+  return server_median_jitter(i);
 }
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
@@ -835,9 +813,8 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
     }
     // The slew removes avgtime of offset: shift the stored samples so the
     // regression is not biased toward pre-slew values while it decays
-    for (int i = 0; i <= CONSENSUS_HIST; i++)
-      for (int j = 0; j < hist_n[i]; j++)
-        hist[i][j].offset -= avgtime;   // includes the consensus slot
+    for (int j = 0; j < hist_n; j++)
+      hist[j].offset -= avgtime;
   }
 
   if (daemon_mode && is_drift_mode()) {
@@ -1113,10 +1090,6 @@ static int poll_servers(int argc, char *argv[], int precision,
       continue;
     }
     jitter_note(i, jitter);
-    // Keep the raw offset for consensus; the per-server history is only
-    // used for history_spread scoring. Smoothing happens once, on the
-    // consensus offset below.
-    history_push(i, ts.offset);
     if (verbose)
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
         urls[i], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
@@ -1147,10 +1120,10 @@ static int poll_servers(int argc, char *argv[], int precision,
   // Smooth the consensus offset over its own history, once: the filtered
   // estimate is what gets applied, and its Theil-Sen slope is the drift
   // estimate, robust across all servers
-  struct estimate ce = history_push(CONSENSUS_HIST, *avgtime);
+  struct estimate ce = history_push(*avgtime);
   *avgtime = ce.offset;
   drift_slope = ce.slope;
-  drift_slope_valid = hist_n[CONSENSUS_HIST] >= HISTORY_MIN_TS;
+  drift_slope_valid = hist_n >= HISTORY_MIN_TS;
   return 0;
 }
 

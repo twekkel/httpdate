@@ -6,7 +6,6 @@
 #   spike    - correct Date, 35% of requests delayed 200-250 ms
 #   alt      - correct Date, alternating 20 ms / 240 ms delay (guaranteed
 #              ~220 ms jitter in every bisection, for deterministic tests)
-#   delay    - correct Date, constant 300 ms delay
 #   badclock - Date shifted +5 s, no delay
 #   hang     - accepts the connection, never responds (client timeout)
 # The Date is stamped at request receipt, like a real server.
@@ -31,8 +30,6 @@ class H(http.server.BaseHTTPRequestHandler):
             time.sleep(0.2 + random.random() * 0.05)
         elif MODE == "jitter":
             time.sleep(random.random() * 0.05)
-        elif MODE == "delay":
-            time.sleep(0.3)
         self.send_response(200)
         self.send_header("Date", email.utils.formatdate(t, usegmt=True))
         self.send_header("Content-Length", "0")

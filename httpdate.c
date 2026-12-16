@@ -41,7 +41,7 @@
 #define MAX_PPM                 2
 #define MAX_URLS                8
 #define NS_SEC                  1000000000L
-#define VERSION                 "1.1.0"
+#define VERSION                 "1.2.0"
 
 // Prometheus metrics (-M) are a build-time feature, like the NTP server
 #ifdef WITH_METRICS

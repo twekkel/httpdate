@@ -60,6 +60,14 @@ int main(void) {
     server_median_jitter(0) == 0.010);
   check("consistently quiet server outranks spiky one",
     server_score(1) < server_score(0));
+  // a failed round must sink a server's score (not freeze it); a single
+  // transient failure must not (median ring)
+  jitter_note(1, 1e9);
+  check("one failed round does not sink the median",
+    server_score(1) < server_score(0));
+  for (int k = 0; k < 6; k++) jitter_note(1, 1e9);
+  check("repeated failures sink the server below the quiet one",
+    server_score(1) > server_score(0));
 
   // jitter_stat: one spiked RTT must not inflate the jitter (max-min would:
   // 240 ms here)

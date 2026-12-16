@@ -1102,11 +1102,14 @@ static int poll_servers(int argc, char *argv[], int precision,
                        : (precision > DEFAULT_PRECISION ? DEFAULT_PRECISION : precision);
     struct timesample ts = {0};
     double jitter = 0.0;
-    if (bisect(urls[i], p, &ts.offset, &ts.rtt, &ts.resolution, &jitter) < 0)
+    if (bisect(urls[i], p, &ts.offset, &ts.rtt, &ts.resolution, &jitter) < 0) {
+      jitter_note(i, 1e9);   // failed round: sink the score, don't freeze it
       continue;
+    }
     if (sanity_mode && dabs(ts.offset) > MAX_OFFSET) {
       if (verbose)
         print_log(0, "%-25s | Offset exceeds %ld s, ignored", urls[i], MAX_OFFSET);
+      jitter_note(i, 1e9);   // lying server: sink the score too
       continue;
     }
     jitter_note(i, jitter);

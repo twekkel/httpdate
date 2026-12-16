@@ -79,7 +79,7 @@ static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 
 
 // Per-server sample history: the offset estimate is a robust regression over
 // the ring, so one spike-corrupted round does not move it
-struct sample { double t, offset; long long res; };
+struct sample { double t, offset; };
 static struct sample hist[MAX_URLS][HISTORY_LEN];
 static int hist_n[MAX_URLS];
 
@@ -101,16 +101,23 @@ static double now_s(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec / NS_SEC;
 }
 
-// Estimate from server i's history: the median of the raw offsets while the
-// history is short (a Theil-Sen fit needs enough samples to reject a spike),
-// then the Theil-Sen median-slope fit evaluated at the median sample time,
-// not the newest sample, so a spike on the newest round has no leverage.
-// *est_slope is the offset change per second (the clock's fractional
-// frequency); it is only meaningful once the Theil-Sen fit is used.
-static void history_estimate(int i, double *est_offset, double *est_slope) {
+// Record one measurement of server i and return the history-based estimate:
+// the lower median of the raw offsets while the history is short (a Theil-Sen
+// fit needs HISTORY_MIN_TS samples to reject a spike), then the Theil-Sen
+// median-slope fit evaluated at the median sample time, not the newest
+// sample, so a spike on the newest round has no leverage. *est_slope is the
+// offset change per second (the clock's fractional frequency); it is only
+// meaningful once the Theil-Sen fit is used.
+static void history_push(int i, double offset, double *est_offset,
+  double *est_slope) {
   struct sample *h = hist[i];
-  int n = hist_n[i];
+  if (hist_n[i] == HISTORY_LEN)
+    memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
+  else
+    hist_n[i]++;
+  h[hist_n[i] - 1] = (struct sample){ now_s(), offset };
 
+  int n = hist_n[i];
   double offs[HISTORY_LEN];
   for (int j = 0; j < n; j++)
     offs[j] = h[j].offset;
@@ -148,32 +155,6 @@ static void history_estimate(int i, double *est_offset, double *est_slope) {
   insert_sort(times, n);
   *est_offset = inter[n / 2] + slope * times[n / 2];
   *est_slope = slope;
-}
-
-// Record one measurement of server i and return the history-based estimate.
-// A round whose resolution is much coarser than the history's median was
-// degraded by jitter (the bisection exited early): it is kept out of the
-// history so it cannot pull the estimate, but the caller still reports its
-// resolution.
-static void history_push(int i, double offset, long long res,
-  double *est_offset, double *est_slope) {
-  struct sample *h = hist[i];
-  if (hist_n[i] > 0) {
-    double res_d[HISTORY_LEN];
-    for (int j = 0; j < hist_n[i]; j++)
-      res_d[j] = (double)h[j].res;
-    insert_sort(res_d, hist_n[i]);
-    if ((double)res > 2.0 * res_d[hist_n[i] / 2]) {
-      history_estimate(i, est_offset, est_slope);
-      return;
-    }
-  }
-  if (hist_n[i] == HISTORY_LEN)
-    memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
-  else
-    hist_n[i]++;
-  h[hist_n[i] - 1] = (struct sample){ now_s(), offset, res };
-  history_estimate(i, est_offset, est_slope);
 }
 
 // Record a jitter measurement: the last value for this round, and the
@@ -1134,7 +1115,7 @@ static void consensus_fallback(char **urls, int n_urls, int precision, int best,
       continue;
     jitter_note(i, j);
     double eo, sl;
-    history_push(i, ts.offset, ts.resolution, &eo, &sl);
+    history_push(i, ts.offset, &eo, &sl);
     ts.offset = eo;
     samples[n++] = ts;
   }
@@ -1199,7 +1180,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   jitter_note(best, jitter);
   // Smooth the primary's offset over its sample history
   *avgtime = ts.offset;
-  history_push(best, *avgtime, ts.resolution, avgtime, &drift_slope);
+  history_push(best, *avgtime, avgtime, &drift_slope);
   drift_slope_valid = hist_n[best] >= HISTORY_MIN_TS;   // Theil-Sen slope is spike-robust
   *resolution = ts.resolution;
   *min_rtt = ts.rtt;

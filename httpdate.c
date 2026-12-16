@@ -74,6 +74,11 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // Rounds of history before the Theil-Sen fit is trusted: below this the
 // estimate is the median of raw offsets. Tune here.
 #define HISTORY_MIN_TS 5
+// RTT samples kept per bisection/sanity round: 1 warm-up + one per poll,
+// and precision is capped at 9 by parse_args
+#define MAX_POLLS 12
+// Samples farther than this many MADs from the median are outliers
+#define MAD_THRESHOLD 3.0
 
 // Per-server sample history: the offset estimate is a robust regression over
 // the ring, so one spike-corrupted round does not move it
@@ -108,11 +113,12 @@ static double now_s(void) {
 // the lower median of the raw offsets while the history is short (a Theil-Sen
 // fit needs HISTORY_MIN_TS samples to reject a spike), then the Theil-Sen
 // median-slope fit evaluated at the median sample time, not the newest
-// sample, so a spike on the newest round has no leverage. *est_slope is the
-// offset change per second (the clock's fractional frequency); it is only
+// sample, so a spike on the newest round has no leverage. estimate.slope is
+// the offset change per second (the clock's fractional frequency); it is only
 // meaningful once the Theil-Sen fit is used.
-static void history_push(int i, double offset, double *est_offset,
-  double *est_slope) {
+struct estimate { double offset, slope; };
+
+static struct estimate history_push(int i, double offset) {
   struct sample *h = hist[i];
   if (hist_n[i] == HISTORY_LEN)
     memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
@@ -128,9 +134,7 @@ static void history_push(int i, double offset, double *est_offset,
 
   if (n < HISTORY_MIN_TS) {
     // Lower median: with a spike on the newest sample the spike is the max
-    *est_offset = offs[(n - 1) / 2];
-    *est_slope = 0.0;
-    return;
+    return (struct estimate){ offs[(n - 1) / 2], 0.0 };
   }
 
   // Theil-Sen: median of pairwise slopes and of the intercepts, robust
@@ -142,11 +146,8 @@ static void history_push(int i, double offset, double *est_offset,
       double dt = h[b].t - h[a].t;
       if (dt > 0.0) slopes[ns++] = (h[b].offset - h[a].offset) / dt;
     }
-  if (ns == 0) {   // all samples share a timestamp: no slope information
-    *est_offset = offs[(n - 1) / 2];
-    *est_slope = 0.0;
-    return;
-  }
+  if (ns == 0)   // all samples share a timestamp: no slope information
+    return (struct estimate){ offs[(n - 1) / 2], 0.0 };
   insert_sort(slopes, ns);
   double slope = slopes[ns / 2];
   double inter[HISTORY_LEN], times[HISTORY_LEN];
@@ -156,8 +157,9 @@ static void history_push(int i, double offset, double *est_offset,
   }
   insert_sort(inter, n);
   insert_sort(times, n);
-  *est_offset = inter[n / 2] + slope * times[n / 2];
-  *est_slope = slope;
+  // Evaluate at the median sample time, not the newest sample, so a spike
+  // on the newest round has no leverage
+  return (struct estimate){ inter[n / 2] + slope * times[n / 2], slope };
 }
 
 // Record one round's jitter into the server's ring
@@ -457,7 +459,7 @@ static int poll_at(struct session *s, long long when, long long comp_ns,
 // quieter than full bisections when ranking servers; the median does not,
 // and one spiked poll cannot inflate it
 static double jitter_stat(const long long rtts[], int n, long long min_ns) {
-  double d[12];
+  double d[MAX_POLLS];
   for (int j = 0; j < n; j++)
     d[j] = (double)(rtts[j] - min_ns) * 1e-9;
   insert_sort(d, n);
@@ -474,7 +476,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
   long long rtt_ns, min_ns, max_ns, total_ns = 0;
   long long nap = NS_SEC, when = nap >> precision;
   long long sec_offset, first_offset = 0, prev_offset = 0;
-  long long rtts[12];   // warm-up + at most one RTT per poll (precision <= 9)
+  long long rtts[MAX_POLLS];
   int polls = 0, rn = 0;
 
   if (session_open(&s, url, &rtt_ns) < 0) return -1;
@@ -566,7 +568,7 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   // Drop samples more than 3 MADs away from the median. With exactly
   // agreeing samples MAD is 0 and the threshold would drop valid samples,
   // so floor it at the median resolution (median in ns, converted once)
-  double threshold = 3.0 * mad;
+  double threshold = MAD_THRESHOLD * mad;
   long long res[MAX_URLS];
   for (int j = 0; j < valid_samples; j++)
     res[j] = samples[j].resolution;
@@ -1105,18 +1107,17 @@ static int poll_servers(int argc, char *argv[], int precision,
     }
     jitter_note(i, jitter);
     // Smooth the offset over this server's sample history
-    double est, slope;
-    history_push(i, ts.offset, &est, &slope);
+    struct estimate e = history_push(i, ts.offset);
     if (i == first) {
-      drift_slope = slope;
+      drift_slope = e.slope;
       drift_slope_valid = hist_n[i] >= HISTORY_MIN_TS;   // Theil-Sen slope is spike-robust
     }
     if (verbose)
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
-        urls[i], to_ms(est), to_ms(ts.rtt), to_ms(jitter),
+        urls[i], to_ms(e.offset), to_ms(ts.rtt), to_ms(jitter),
         to_ms((double)ts.resolution / NS_SEC));
     ts.url = urls[i];
-    ts.offset = est;
+    ts.offset = e.offset;
     samples[valid_samples++] = ts;
   }
 

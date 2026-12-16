@@ -660,7 +660,8 @@ static void stop_ntp_server(void) {
   }
 }
 
-// On SIGTERM, stop NTP server
+// On SIGINT/SIGTERM/SIGHUP, stop the NTP server child, then re-raise with the
+// default action so the process dies with the right exit status
 static void handle_signal(int sig) {
   int saved_errno = errno;
   sigset_t chld;

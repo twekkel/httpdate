@@ -69,7 +69,6 @@ static const char *proxy = NULL;
 static const char *metrics_dir = NULL;   // -M: Prometheus metrics directory
 static int verbose       = 0;
 static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
-static double server_jitter[MAX_URLS];     // last RTT spread per URL; <0 = failed
 static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 = unknown
 
 #define HISTORY_LEN 8
@@ -157,11 +156,10 @@ static void history_push(int i, double offset, double *est_offset,
   *est_slope = slope;
 }
 
-// Record a jitter measurement: the last value for this round, and the
-// minimum across rounds for ranking -- a server with one clean round keeps
-// its good rank through later spikes
+// Record a jitter measurement: the minimum across rounds is used for
+// ranking -- a server with one clean round keeps its good rank through
+// later spikes
 static void jitter_note(int i, double j) {
-  server_jitter[i] = j;
   if (server_minjitter[i] < 0 || j < server_minjitter[i])
     server_minjitter[i] = j;
 }
@@ -426,11 +424,11 @@ static double jitter_stat(const long long rtts[], int n, long long min_ns) {
 }
 
 // Measure the offset of one server by bisecting the local second boundary.
-// *tick receives the estimated sub-second time of that boundary, *resolution
-// the uncertainty of the offset (never finer than the RTT jitter), *jitter
-// the RTT spread of the polls. Returns 0 on success, -1 on failure.
+// *resolution receives the uncertainty of the offset (never finer than the
+// RTT jitter), *jitter the robust RTT spread of the polls. Returns 0 on
+// success, -1 on failure.
 static int bisect(const char *url, int precision, double *offset, double *rtt,
-  long long *resolution, double *jitter, long long *tick) {
+  long long *resolution, double *jitter) {
   struct session s;
   long long rtt_ns, min_ns, max_ns, total_ns = 0;
   long long nap = NS_SEC, when = nap >> precision;
@@ -484,7 +482,6 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
   if (verbose > 1) print_log(0, "when: %lld, nap: %lld", when, nap);
 
-  *tick   = when;
   *offset = -(double)first_offset + 1.0 - (double)when / (double)NS_SEC;
   *rtt    = (double)total_ns / polls * 1e-9;
   *jitter = jitter_stat(rtts, rn, min_ns);
@@ -495,61 +492,6 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
   session_close(&s);
   return 0;
-}
-
-// Validate a server against the primary with two bracket polls at
-// tick -/+ window. The second-boundary bit must flip between them (a second
-// wrap adds +1 to both local and remote, cancelling the flip), and the
-// absolute bit must match the primary's whole-second offset within 1 s --
-// the flip difference alone is blind to constant whole-second errors.
-// Returns 0 if the server agrees (filling avg RTT and jitter), 1 if it
-// answered but disagrees, -1 if it could not be measured.
-static int sanity_check(const char *url, long long tick, long long window,
-  double prim_offset, double *rtt, double *jitter) {
-  struct session s;
-  long long rtt_ns, min_ns, max_ns, total_ns = 0, bit[2], w[2];
-  long long rtts[3];   // warm-up + the two bracket polls
-  int rn = 0;
-  int ret = -1;
-
-  if (session_open(&s, url, &rtt_ns) < 0) return -1;
-  min_ns = max_ns = rtt_ns;
-  rtts[rn++] = rtt_ns;
-
-  for (int k = 0; k < 2; k++) {
-    w[k] = ((tick + (k ? window : -window)) % NS_SEC + NS_SEC) % NS_SEC;
-    if (poll_at(&s, w[k], min_ns, &bit[k], &rtt_ns) < 0)
-      goto done;
-    rtts[rn++] = rtt_ns;
-    min_ns = min_ll(min_ns, rtt_ns);
-    max_ns = max_ll(max_ns, rtt_ns);
-    total_ns += rtt_ns;
-  }
-
-  if (verbose > 1)
-    print_log(0, "%-25s sanity: %09lli / %09lli => %lld / %lld",
-      url, w[0], w[1], bit[0], bit[1]);
-
-  // Agree iff the tick lies inside the bracket: bit steps -1 at the tick
-  // and +1 at the 1 s wrap, so across the bracket agree means
-  // bit[1]-bit[0] != (w[1] < w[0]). Plus the absolute whole-second check:
-  // nearest integer without libm (llround needs -lm, which we don't link)
-  long long expect = (long long)(prim_offset + (prim_offset >= 0 ? 0.5 : -0.5));
-  if (bit[1] - bit[0] == (w[1] < w[0]) ||
-      llabs(bit[0] - expect) > 1 || llabs(bit[1] - expect) > 1) {
-    ret = 1;
-    if (verbose)
-      print_log(0, "%-25s | sanity check failed: tick outside +/- %lld ms window",
-        url, to_ms((double)window / NS_SEC));
-  } else {
-    *rtt    = (double)total_ns / 2.0 * 1e-9;
-    *jitter = jitter_stat(rtts, rn, min_ns);
-    ret = 0;
-  }
-
-done:
-  session_close(&s);
-  return ret;
 }
 
 // *used_res gets the coarsest resolution among the samples that survived
@@ -1081,66 +1023,18 @@ static void confirm_startup(void) {
   confirm_fd = -1;
 }
 
-// The primary is unconfirmed (nobody agrees with it, or its own jitter
-// degraded the resolution): bisect the other servers too and combine all
-// independent offsets with the median/MAD consensus. The primary's
-// measurement is reused, not repeated.
-// Full bisection of one server into a timesample, applying the MAX_OFFSET
-// sanity limit. Returns 0 on success (and the RTT jitter), -1 on failure.
-static int measure(const char *url, int precision, struct timesample *s,
-  double *jitter, long long *tick) {
-  if (bisect(url, precision, &s->offset, &s->rtt, &s->resolution, jitter, tick) < 0)
-    return -1;
-  if (sanity_mode && dabs(s->offset) > MAX_OFFSET) {
-    if (verbose)
-      print_log(0, "%-25s | Offset exceeds %ld s, ignored", url, MAX_OFFSET);
-    return -1;
-  }
-  s->url = url;
-  return 0;
-}
-
-static void consensus_fallback(char **urls, int n_urls, int precision, int best,
-  double *avgtime, long long *resolution, double *min_rtt, int *valid_servers) {
-  struct timesample samples[MAX_URLS];
-  int n = 0;
-
-  samples[n++] = (struct timesample){ urls[best], *avgtime, *min_rtt, *resolution };
-
-  for (int i = 0; i < n_urls; i++) {
-    struct timesample ts;
-    double j;
-    long long tick;
-    if (i == best || measure(urls[i], precision, &ts, &j, &tick) < 0)
-      continue;
-    jitter_note(i, j);
-    double eo, sl;
-    history_push(i, ts.offset, &eo, &sl);
-    ts.offset = eo;
-    samples[n++] = ts;
-  }
-  if (n < 2) return;   // nobody else measurable: keep the primary
-
-  int used = 0;
-  long long used_res = *resolution;
-  if (calculate_offset(samples, n, avgtime, &used, &used_res) < 0)
-    return;
-
-  *resolution    = used_res;   // coarsest of the servers that survived consensus
-  *min_rtt       = samples[0].rtt;
-  for (int j = 1; j < n; j++)
-    *min_rtt = min_d(*min_rtt, samples[j].rtt);
-  *valid_servers = used;
-}
-
-// Measure all servers once: bisect the least-jitter server in full and
-// validate the others with two bracket polls around its tick. Returns 0 on
-// success, -1 when no usable time was obtained.
+// Measure all servers once and combine them into one offset and resolution:
+// the least-jitter server (the primary) is bisected at full precision, the
+// peers at a coarser precision since their offsets only feed the consensus.
+// Each offset is smoothed over its per-server history before consensus.
+// Returns 0 on success, -1 when no usable time was obtained.
 static int poll_servers(int argc, char *argv[], int precision,
   double *avgtime, long long *resolution, double *min_rtt,
   int *valid_servers) {
-  char **urls  = argv + optind;
-  int n_urls   = argc - optind;
+  char **urls = argv + optind;
+  int n_urls  = argc - optind;
+  struct timesample samples[MAX_URLS] = {0};
+  int valid = 0;
 
   *valid_servers = 0;
 
@@ -1153,81 +1047,54 @@ static int poll_servers(int argc, char *argv[], int precision,
         (server_minjitter[first] < 0 || server_minjitter[i] < server_minjitter[first]))
       first = i;
 
-  // Full bisection on the least-jitter server that responds; on failure
-  // fall back to the others in command-line order, skipping known failures
-  int best = -1;
-  struct timesample ts = {0};
-  double jitter = 0.0;
-  long long tick = 0;
-
-  for (int k = 0; k < n_urls && best < 0; k++) {
-    int i = (first + k) % n_urls;
-    if (k > 0 && server_jitter[i] < 0) continue;
-    if (measure(urls[i], precision, &ts, &jitter, &tick) < 0)
+  for (int i = 0; i < n_urls; i++) {
+    // Peers only feed the consensus, so bisect them coarser than the primary
+    int p = i == first ? precision
+                       : (precision > DEFAULT_PRECISION ? DEFAULT_PRECISION : precision);
+    struct timesample ts = {0};
+    double jitter = 0.0;
+    if (bisect(urls[i], p, &ts.offset, &ts.rtt, &ts.resolution, &jitter) < 0)
       continue;
-    best = i;
+    if (sanity_mode && dabs(ts.offset) > MAX_OFFSET) {
+      if (verbose)
+        print_log(0, "%-25s | Offset exceeds %ld s, ignored", urls[i], MAX_OFFSET);
+      continue;
+    }
+    jitter_note(i, jitter);
+    // Smooth the offset over this server's sample history
+    double est, slope;
+    history_push(i, ts.offset, &est, &slope);
+    if (i == first) {
+      drift_slope = slope;
+      drift_slope_valid = hist_n[i] >= HISTORY_MIN_TS;   // Theil-Sen slope is spike-robust
+    }
+    if (verbose)
+      print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
+        urls[i], to_ms(est), to_ms(ts.rtt), to_ms(jitter),
+        to_ms((double)ts.resolution / NS_SEC));
+    ts.url = urls[i];
+    ts.offset = est;
+    samples[valid++] = ts;
   }
 
-  if (best < 0) {
+  if (valid == 0) {
     print_log(1, "No suitable servers available");
     return -1;
   }
 
-  if (verbose)
-    print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
-      urls[best], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
-      to_ms((double)ts.resolution / NS_SEC));
-  jitter_note(best, jitter);
-  // Smooth the primary's offset over its sample history
-  *avgtime = ts.offset;
-  history_push(best, *avgtime, avgtime, &drift_slope);
-  drift_slope_valid = hist_n[best] >= HISTORY_MIN_TS;   // Theil-Sen slope is spike-robust
-  *resolution = ts.resolution;
-  *min_rtt = ts.rtt;
-  *valid_servers = 1;
+  // The lowest RTT is the most accurate server
+  *min_rtt = samples[0].rtt;
+  for (int j = 1; j < valid; j++)
+    *min_rtt = min_d(*min_rtt, samples[j].rtt);
 
-  // The window scales with the primary's resolution, but never below the
-  // primary's RTT; above 0.5 s the two probes coincide modulo 1 s and the
-  // flip test degenerates, so clamp below that
-  long long window = 3 * ts.resolution;
-  long long rtt_floor = (long long)(ts.rtt * NS_SEC);
-  if (window < rtt_floor) window = rtt_floor;
-  bool window_clamped = window >= NS_SEC / 2;
-  if (window_clamped) window = NS_SEC / 2 - 1;
-
-  bool disagree = false;
-  for (int i = 0; i < n_urls; i++) {
-    if (i == best) continue;
-
-    double srtt = 0.0, sjit = 0.0;
-    int rc = sanity_check(urls[i], tick, window, ts.offset, &srtt, &sjit);
-    disagree |= rc > 0;
-    if (rc != 0) {
-      server_jitter[i] = -1;
-      continue;
-    }
-    jitter_note(i, sjit);
-
-    if (verbose)
-      print_log(0, "%-25s | Sanity ok (within %lld ms) | RTT: %lld ms | Jitter: %lld ms",
-        urls[i], to_ms((double)window / NS_SEC), to_ms(srtt), to_ms(sjit));
-    (*valid_servers)++;
-    *min_rtt = min_d(*min_rtt, srtt);
+  int used = 0;
+  long long used_res = 0;
+  if (calculate_offset(samples, valid, avgtime, &used, &used_res) < 0) {
+    print_log(1, "No servers passed consensus filters");
+    return -1;
   }
-
-  // Unreachable peers alone do not trigger this; one that answered and
-  // disagreed does. A noisy primary alone does not either -- unless the
-  // sanity window hit the clamp, in which case the bracket test cannot
-  // discriminate and every peer "agrees" vacuously, so the single
-  // measurement is not trusted.
-  if ((disagree && *valid_servers == 1) || window_clamped) {
-    print_log(1, "No server confirms %s, measuring all servers", urls[best]);
-    consensus_fallback(urls, n_urls, precision, best, avgtime, resolution,
-      min_rtt, valid_servers);
-  }
-
-  // Servers that agree with the primary share its offset, so *avgtime is the
-  // primary's unless the fallback above replaced it
+  *resolution    = used_res;   // coarsest of the servers that survived consensus
+  *valid_servers = used;
   return 0;
 }
 

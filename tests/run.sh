@@ -76,28 +76,28 @@ timeout 90 $BIN -d $G0 >/tmp/t1.out 2>&1
 expect "single good server" 125 /tmp/t1.out
 
 timeout 90 $BIN -d $G0 $G1 $JU >/tmp/t2.out 2>&1
-expect "three servers incl. jitter peer" 125 /tmp/t2.out "Sanity ok" "!measuring all servers"
+expect "three servers incl. jitter peer" 125 /tmp/t2.out
 
 timeout 90 $BIN -d $G0 $G1 >/tmp/t3.out 2>&1
-expect "two good servers" 125 /tmp/t3.out "Sanity ok"
+expect "two good servers" 125 /tmp/t3.out
 
 timeout 90 $BIN -d $AL $G0 $G1 >/tmp/t4.out 2>&1
-expect "jittery server as primary -> fallback" 125 /tmp/t4.out "measuring all servers"
+expect "jittery peer does not corrupt consensus" 125 /tmp/t4.out
 
 timeout 90 $BIN -d $BC $G0 $G1 >/tmp/t5.out 2>&1
 expect "bad clock (+5 s) as primary -> rejected" 125 /tmp/t5.out "Dropping outlier"
 
 timeout 90 $BIN -d $G0 $G1 $BC >/tmp/t6.out 2>&1
-expect "bad clock as peer -> rejected" 125 /tmp/t6.out "sanity check failed"
+expect "bad clock as peer -> rejected by consensus" 125 /tmp/t6.out "Dropping outlier"
 
 timeout 90 $BIN -d -p 9 $AL $G0 $G1 >/tmp/t9.out 2>&1
-expect "jittery primary at -p 9, jitter floors resolution" 250 /tmp/t9.out "measuring all servers"
+expect "jittery primary at -p 9, jitter floors resolution" 250 /tmp/t9.out
 
 timeout 90 $BIN -d $JU $G0 >/tmp/t10.out 2>&1
-expect "jittery server as primary, no spurious fallback" 125 /tmp/t10.out "!measuring all servers"
+expect "jittery primary, consensus still fine" 125 /tmp/t10.out
 
 timeout 90 $BIN -d $G0 $SP $JU >/tmp/t11.out 2>&1
-expect "jitter/spike on bracket-validated peers" 125 /tmp/t11.out
+expect "jitter/spike peers handled by consensus" 125 /tmp/t11.out
 
 start hang $P5
 timeout 90 $BIN -d $HG $G0 >/tmp/t7.out 2>&1

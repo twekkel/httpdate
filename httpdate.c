@@ -82,17 +82,20 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 #define MAD_THRESHOLD 3.0
 
 // Per-server sample history: the offset estimate is a robust regression over
-// the ring, so one spike-corrupted round does not move it
+// the ring, so one spike-corrupted round does not move it. Slot MAX_URLS is
+// the consensus offset of each round, used for the drift estimate.
+#define CONSENSUS_HIST MAX_URLS
 struct sample { double t, offset; };
-static struct sample hist[MAX_URLS][HISTORY_LEN];
-static int hist_n[MAX_URLS];
+static struct sample hist[MAX_URLS + 1][HISTORY_LEN];
+static int hist_n[MAX_URLS + 1];
 
 // Per-server ring of round jitters: the primary is the server with the
 // lowest median jitter, so one lucky quiet round does not win permanently
 static double server_jitter[MAX_URLS][HISTORY_LEN];
 static int server_jitter_n[MAX_URLS];
 
-// Drift estimate from the primary's regression slope (valid with enough samples)
+// Drift estimate from the consensus history's regression slope (valid with
+// enough samples)
 static double drift_slope = 0.0;
 static bool drift_slope_valid = false;
 
@@ -832,15 +835,15 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
     }
     // The slew removes avgtime of offset: shift the stored samples so the
     // regression is not biased toward pre-slew values while it decays
-    for (int i = 0; i < MAX_URLS; i++)
+    for (int i = 0; i <= CONSENSUS_HIST; i++)
       for (int j = 0; j < hist_n[i]; j++)
-        hist[i][j].offset -= avgtime;
+        hist[i][j].offset -= avgtime;   // includes the consensus slot
   }
 
   if (daemon_mode && is_drift_mode()) {
     if (starttime) {
-      // Calculate systematic clock drift: prefer the regression slope over
-      // the primary's sample history (raw offsets, so unaffected by the /2
+      // Calculate systematic clock drift: prefer the consensus history's
+      // regression slope (raw consensus offsets, so unaffected by the /2
       // damping above); fall back to offset/elapsed with a single sample
       double elapsed = (double)(time(NULL) - starttime);
       double drift = drift_slope_valid ? drift_slope : avgtime / elapsed;
@@ -1109,10 +1112,6 @@ static int poll_servers(int argc, char *argv[], int precision,
     jitter_note(i, jitter);
     // Smooth the offset over this server's sample history
     struct estimate e = history_push(i, ts.offset);
-    if (i == first) {
-      drift_slope = e.slope;
-      drift_slope_valid = hist_n[i] >= HISTORY_MIN_TS;   // Theil-Sen slope is spike-robust
-    }
     if (verbose)
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
         urls[i], to_ms(e.offset), to_ms(ts.rtt), to_ms(jitter),
@@ -1140,6 +1139,12 @@ static int poll_servers(int argc, char *argv[], int precision,
   }
   *resolution    = used_res;   // coarsest of the servers that survived consensus
   *valid_servers = used;
+
+  // The consensus offset feeds its own history: its Theil-Sen slope is the
+  // drift estimate, robust across all servers (not just the primary)
+  struct estimate ce = history_push(CONSENSUS_HIST, *avgtime);
+  drift_slope = ce.slope;
+  drift_slope_valid = hist_n[CONSENSUS_HIST] >= HISTORY_MIN_TS;
   return 0;
 }
 

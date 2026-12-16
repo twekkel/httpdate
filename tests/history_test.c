@@ -118,6 +118,77 @@ int main(void) {
     check(name, (mx - mn >= 50000000LL) == (hist_n[si] == before));
   }
 
+  // Fuzz: 300 rounds over 3 servers with wild RTT spikes. A round whose
+  // polls spiked (max-min >= 50 ms) also gets a corrupted offset, like a
+  // flipped second-boundary bit. The history estimate (from 2 samples on)
+  // and the 3-server consensus must both stay near the true offset.
+  {
+    unsigned long long rng = 0x9e3779b97f4a7c15ULL;   // fixed seed: reproducible
+    #define RND() (rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17, rng)
+    const double truth = 0.005;
+    const char *names[3] = {"fuzz-a", "fuzz-b", "fuzz-c"};
+    history_clear_all();
+    for (int round = 0; round < 300; round++) {
+      struct timesample ts[3];
+      double est3[3], slope3;
+      for (int s = 0; s < 3; s++) {
+        int n = 3 + (int)(RND() % 7);                    // 3..9 polls
+        long long rtt[12], mn = LLONG_MAX, mx = 0;
+        for (int j = 0; j < n; j++) {
+          rtt[j] = (5 + RND() % 15) * 1000000LL;         // 5..19 ms base
+          if (RND() % 100 < 12)                          // 12% wild spike
+            rtt[j] += (50 + RND() % 400) * 1000000LL;    // +50..450 ms
+          if (rtt[j] < mn) mn = rtt[j];
+          if (rtt[j] > mx) mx = rtt[j];
+        }
+        long long res = NS_SEC >> n;
+        if (mx - mn > res) res = mx - mn;                // resolution floor
+        double off = truth + (double)((long)(RND() % 7) - 3) * 0.001;
+        if (mx - mn >= 50000000LL)                        // spiked round:
+          off += 0.05 + (double)(RND() % 400) * 0.001;   // corrupted bit
+        int big = 0;   // polls spiked >= 50 ms above the minimum
+        for (int j = 0; j < n; j++)
+          if (rtt[j] - mn >= 50000000LL) big++;
+        double jstat = jitter_stat(rtt, n, mn);
+        char name[96];
+        snprintf(name, sizeof name, "fuzz round %d srv %d: jitter_stat %.1f ms <= max-min %.1f ms",
+          round, s, jstat * 1000.0, (double)(mx - mn) / 1e6);
+        check(name, jstat <= (double)(mx - mn) * 1e-9 + 1e-12);   // +eps: 1e-9 roundtrip
+        // when spikes are a minority of the polls the median must ignore
+        // them; only a mostly-spiked round may report large jitter
+        if (2 * big < n) {
+          snprintf(name, sizeof name, "fuzz round %d srv %d: jitter_stat %.1f ms with %d spike(s) in minority",
+            round, s, jstat * 1000.0, big);
+          check(name, jstat <= 0.020);
+        }
+        snprintf(name, sizeof name, "fuzz round %d srv %d: res floored at max-min", round, s);
+        check(name, res == max_ll(NS_SEC >> n, mx - mn));
+        history_push(s, off, res, &est3[s], &slope3);
+        if (hist_n[s] >= 2) {
+          snprintf(name, sizeof name, "fuzz round %d srv %d: |est - truth| <= 20 ms (got %.1f ms)",
+            round, s, (est3[s] - truth) * 1000.0);
+          check(name, dabs(est3[s] - truth) <= 0.020);
+        }
+        ts[s] = (struct timesample){ names[s], off, (double)(mn + mx) / 2e9, res };
+      }
+      // at most one server is corrupted per round: corrupt one at random
+      // (done above via independent 12% spike chance; keep consensus
+      // honest by only asserting when at most one offset is off)
+      int bad = 0;
+      for (int s = 0; s < 3; s++)
+        if (dabs(ts[s].offset - truth) > 0.02) bad++;
+      if (bad <= 1) {
+        double out; int used; long long used_res;
+        if (calculate_offset(ts, 3, &out, &used, &used_res) == 0) {
+          char name[96];
+          snprintf(name, sizeof name, "fuzz round %d: consensus |out - truth| <= 20 ms (got %.1f ms)",
+            round, (out - truth) * 1000.0);
+          check(name, dabs(out - truth) <= 0.020);
+        }
+      }
+    }
+  }
+
   printf("-----\n");
   if (failures) {
     printf("%d history test(s) FAILED\n", failures);

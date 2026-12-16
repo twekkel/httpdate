@@ -69,7 +69,6 @@ static const char *proxy = NULL;
 static const char *metrics_dir = NULL;   // -M: Prometheus metrics directory
 static int verbose       = 0;
 static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
-static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 = unknown
 
 #define HISTORY_LEN 8
 // Rounds of history before the Theil-Sen fit is trusted: below this the
@@ -81,6 +80,11 @@ static double server_minjitter[MAX_URLS];  // min jitter seen across rounds; <0 
 struct sample { double t, offset; };
 static struct sample hist[MAX_URLS][HISTORY_LEN];
 static int hist_n[MAX_URLS];
+
+// Per-server ring of round jitters: the primary is the server with the
+// lowest median jitter, so one lucky quiet round does not win permanently
+static double server_jitter[MAX_URLS][HISTORY_LEN];
+static int server_jitter_n[MAX_URLS];
 
 // Drift estimate from the primary's regression slope (valid with enough samples)
 static double drift_slope = 0.0;
@@ -156,12 +160,49 @@ static void history_push(int i, double offset, double *est_offset,
   *est_slope = slope;
 }
 
-// Record a jitter measurement: the minimum across rounds is used for
-// ranking -- a server with one clean round keeps its good rank through
-// later spikes
+// Record one round's jitter into the server's ring
 static void jitter_note(int i, double j) {
-  if (server_minjitter[i] < 0 || j < server_minjitter[i])
-    server_minjitter[i] = j;
+  if (server_jitter_n[i] == HISTORY_LEN)
+    memmove(server_jitter[i], server_jitter[i] + 1, (HISTORY_LEN - 1) * sizeof **server_jitter);
+  else
+    server_jitter_n[i]++;
+  server_jitter[i][server_jitter_n[i] - 1] = j;
+}
+
+// Median jitter over a server's recent rounds; -1 if no measurements yet
+static double server_median_jitter(int i) {
+  int n = server_jitter_n[i];
+  if (n == 0) return -1.0;
+  double tmp[HISTORY_LEN];
+  for (int j = 0; j < n; j++)
+    tmp[j] = server_jitter[i][j];
+  insert_sort(tmp, n);
+  return tmp[n / 2];
+}
+
+// Spread (MAD) of a server's stored offsets around their median: a stable,
+// honest server has a low value even if its absolute offset is nonzero
+static double history_spread(int i) {
+  int n = hist_n[i];
+  if (n == 0) return 0.0;
+  double offs[HISTORY_LEN];
+  for (int j = 0; j < n; j++)
+    offs[j] = hist[i][j].offset;
+  insert_sort(offs, n);
+  double med = offs[n / 2], dev[HISTORY_LEN];
+  for (int j = 0; j < n; j++)
+    dev[j] = dabs(hist[i][j].offset - med);
+  insert_sort(dev, n);
+  return dev[n / 2];
+}
+
+// Primary score: typical jitter plus history spread, both in seconds, so
+// equal weights. -1 if the server has no measurements yet. One lucky quiet
+// round moves the median only marginally, so primacy is not sticky.
+static double server_score(int i) {
+  double mj = server_median_jitter(i);
+  if (mj < 0) return -1.0;
+  return mj + history_spread(i);
 }
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
@@ -1038,14 +1079,16 @@ static int poll_servers(int argc, char *argv[], int precision,
 
   *valid_servers = 0;
 
-  // Most reliable = least jitter seen across rounds; before the first
-  // round there is no data, so start with the first URL. A strictly lower
-  // min-jitter elsewhere wins, so the primary moves to the better server.
+  // Most reliable = lowest score (median jitter + history spread); before
+  // the first round there is no data, so start with the first URL. A
+  // strictly lower score elsewhere wins, so the primary moves to the
+  // server with the best history.
   int first = 0;
-  for (int i = 1; i < n_urls; i++)
-    if (server_minjitter[i] >= 0 &&
-        (server_minjitter[first] < 0 || server_minjitter[i] < server_minjitter[first]))
+  for (int i = 1; i < n_urls; i++) {
+    double si = server_score(i), sf = server_score(first);
+    if (si >= 0 && (sf < 0 || si < sf))
       first = i;
+  }
 
   for (int i = 0; i < n_urls; i++) {
     // Peers only feed the consensus, so bisect them coarser than the primary
@@ -1108,7 +1151,7 @@ int main(int argc, char *argv[]) {
   int precision = parse_args(argc, argv);
 
   for (int i = 0; i < MAX_URLS; i++)
-    server_minjitter[i] = -1;   // unknown until first measured
+    server_jitter_n[i] = 0;   // unknown until first measured
 
   start_run_mode();
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {

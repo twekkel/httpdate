@@ -49,6 +49,18 @@ int main(void) {
   check("slope is 0 below 5 samples", slope == 0.0);
   (void)i;
 
+  // Primary ranking is not sticky: one lucky quiet round among several
+  // jittery ones must not lower the median, and a consistently quiet server
+  // must win over a spiky one (score = median jitter + history spread)
+  server_jitter_n[0] = 0; server_jitter_n[1] = 0;
+  for (int k = 0; k < 5; k++) jitter_note(0, 0.010);
+  jitter_note(0, 0.001);                       // one lucky round
+  for (int k = 0; k < 6; k++) jitter_note(1, 0.002);
+  check("one lucky quiet round does not win the median",
+    server_median_jitter(0) == 0.010);
+  check("consistently quiet server outranks spiky one",
+    server_score(1) < server_score(0));
+
   // jitter_stat: one spiked RTT must not inflate the jitter (max-min would:
   // 240 ms here)
   long long rtts5[5] = {10000000, 11000000, 10000000, 12000000, 250000000};

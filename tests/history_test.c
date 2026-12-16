@@ -33,7 +33,7 @@ static void fuzz(int n_servers, unsigned long long seed) {
     struct timesample ts[MAX_URLS];
     for (int s = 0; s < n_servers; s++) {
       int n = 3 + (int)(RND() % 7);                    // 3..9 polls
-      long long rtt[12], mn = LLONG_MAX, mx = 0;
+      long long rtt[MAX_POLLS], mn = LLONG_MAX, mx = 0;
       for (int j = 0; j < n; j++) {
         rtt[j] = (5 + RND() % 15) * 1000000LL;         // 5..19 ms base
         if (RND() % 100 < 12)                          // 12% wild spike
@@ -67,22 +67,24 @@ static void fuzz(int n_servers, unsigned long long seed) {
       double out; int used; long long used_res;
       if (calculate_offset(ts, n_servers, &out, &used, &used_res) == 0) {
         // the outlier is dropped, or kept only within the surviving
-        // samples' resolution (the MAD threshold is floored there)
-        double res_s = (double)used_res / NS_SEC;
+        // samples' resolution (the MAD threshold is floored there);
         // with 2 servers there is no MAD, only the 0.5 s disagreement
-        // threshold, so bound by that
-        double bound = n_servers < 3 ? 0.5
-                       : (res_s > 0.020 ? res_s : 0.020);
-        double err = dabs(out - truth);
-        if (err > max_cons_err) max_cons_err = err;
-        if (err > bound) cons_viol++;
-        cons_rounds++;
+        // threshold, so bound by that. n=1 has no consensus to check.
+        if (n_servers >= 2) {
+          double res_s = (double)used_res / NS_SEC;
+          double bound = n_servers < 3 ? 0.5
+                         : (res_s > 0.020 ? res_s : 0.020);
+          double err = dabs(out - truth);
+          if (err > max_cons_err) max_cons_err = err;
+          if (err > bound) cons_viol++;
+          cons_rounds++;
+        }
         // the history holds consensus offsets, smoothed once (as in
         // poll_servers)
         struct estimate ce = history_push(out);
         hist[hist_n - 1].t = 1e9 + round * 60.0;   // fixed round spacing
         if (hist_n >= 2) {
-          err = dabs(ce.offset - truth);
+          double err = dabs(ce.offset - truth);
           if (err > max_est_err) max_est_err = err;
           if (err > 0.020) est_viol++;
         }
@@ -139,7 +141,7 @@ int main(void) {
 
   // Primary ranking is not sticky: one lucky quiet round among several
   // jittery ones must not lower the median, and a consistently quiet server
-  // must win over a spiky one (score = median jitter + history spread)
+  // must win over a spiky one (score = median jitter)
   server_jitter_n[0] = 0; server_jitter_n[1] = 0;
   for (int k = 0; k < 5; k++) jitter_note(0, 0.010);
   jitter_note(0, 0.001);                       // one lucky round
@@ -183,7 +185,7 @@ int main(void) {
     {3, {8000000LL, 222000000LL, 9000000LL}},
   };
   {
-      int res_viol = 0, jstat_viol = 0, est_viol = 0;
+    int res_viol = 0, jstat_viol = 0, est_viol = 0;
     history_clear_all();   // the sections above left samples in the history
     for (unsigned b = 0; b < sizeof live / sizeof *live; b++) {
       int n = live[b].n;
@@ -212,9 +214,11 @@ int main(void) {
     check("live replay: estimate stays at the measured 2 ms", est_viol == 0);
   }
 
-  // fuzz with 2, 4 and 8 servers (MAX_URLS)
+  // fuzz with 1, 2, 4, 5 and 8 servers (up to MAX_URLS)
+  fuzz(1, 0x1111111111111111ULL);
   fuzz(2, 0x9e3779b97f4a7c15ULL);
   fuzz(4, 0xdeadbeef12345678ULL);
+  fuzz(5, 0x5555555555555555ULL);
   fuzz(8, 0x0123456789abcdefULL);
 
   printf("-----\n");

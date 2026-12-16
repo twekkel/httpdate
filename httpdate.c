@@ -90,7 +90,7 @@ static struct sample hist[MAX_URLS + 1][HISTORY_LEN];
 static int hist_n[MAX_URLS + 1];
 
 // Per-server ring of round jitters: the primary is the server with the
-// lowest median jitter, so one lucky quiet round does not win permanently
+// lowest median jitter over recent rounds
 static double server_jitter[MAX_URLS][HISTORY_LEN];
 static int server_jitter_n[MAX_URLS];
 
@@ -116,8 +116,8 @@ static double now_s(void) {
 // Record one measurement of server i and return the history-based estimate:
 // the lower median of the raw offsets while the history is short (a Theil-Sen
 // fit needs HISTORY_MIN_TS samples to reject a spike), then the Theil-Sen
-// median-slope fit evaluated at the median sample time, not the newest
-// sample, so a spike on the newest round has no leverage. estimate.slope is
+// median-slope fit evaluated at the median sample time, so a spike on the
+// newest round has no leverage. estimate.slope is
 // the offset change per second (the clock's fractional frequency); it is only
 // meaningful once the Theil-Sen fit is used.
 struct estimate { double offset, slope; };
@@ -161,8 +161,7 @@ static struct estimate history_push(int i, double offset) {
   }
   insert_sort(inter, n);
   insert_sort(times, n);
-  // Evaluate at the median sample time, not the newest sample, so a spike
-  // on the newest round has no leverage
+  // Evaluate at the median sample time, so the newest round has no leverage
   return (struct estimate){ inter[n / 2] + slope * times[n / 2], slope };
 }
 

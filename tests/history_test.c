@@ -214,11 +214,14 @@ int main(void) {
     check("live replay: estimate stays at the measured 2 ms", est_viol == 0);
   }
 
-  // fuzz with 1, 2, 4, 5 and 8 servers (up to MAX_URLS)
+  // fuzz with every server count 1..MAX_URLS
   fuzz(1, 0x1111111111111111ULL);
   fuzz(2, 0x9e3779b97f4a7c15ULL);
+  fuzz(3, 0x3333333333333333ULL);
   fuzz(4, 0xdeadbeef12345678ULL);
   fuzz(5, 0x5555555555555555ULL);
+  fuzz(6, 0x6666666666666666ULL);
+  fuzz(7, 0x7777777777777777ULL);
   fuzz(8, 0x0123456789abcdefULL);
 
   printf("-----\n");

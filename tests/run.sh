@@ -52,6 +52,15 @@ expect_fail() { # expect_fail <name> <outfile> <grep>
   else FAIL=$((FAIL+1)); echo "FAIL - $1 (wanted '$3')"; tail -8 "$2" | sed 's/^/       /'; fi
 }
 
+# Unit test for the history filter and jitter statistic (no network)
+if cc -Wall -std=c11 -Wno-return-type -I. tests/history_test.c log.c utils.c \
+     -o /tmp/httpdate_hist_test -lcurl 2>/tmp/hist_cc.err && /tmp/httpdate_hist_test; then
+  PASS=$((PASS+1)); echo "ok   - history/jitter unit test"
+else
+  FAIL=$((FAIL+1)); echo "FAIL - history/jitter unit test"
+  cat /tmp/hist_cc.err; /tmp/httpdate_hist_test 2>/dev/null | tail -12 | sed 's/^/       /'
+fi
+
 start good $P0; start good $P1; start jitter $P2; start spike $P3; start badclock $P4; start alt $P6
 
 # wait until all started servers answer (or give up after ~5 s)

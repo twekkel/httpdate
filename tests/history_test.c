@@ -77,20 +77,20 @@ int main(void) {
     jitter_stat(rtts3, 3, 10000000) == 0.0);
 
   // Live RTT replay: bisection poll sequences captured from a production
-  // run (log "boe") -- one clean round per server, then spike rounds.
-  static const struct { const char *srv; int n; long long rtt[12]; } live[] = {
-    {"nos.nl", 8, {13000000LL, 14000000LL, 13000000LL, 11000000LL, 11000000LL, 10000000LL, 10000000LL, 11000000LL}},
-    {"ams-ix.nl", 8, {15000000LL, 11000000LL, 15000000LL, 11000000LL, 11000000LL, 7000000LL, 9000000LL, 10000000LL}},
-    {"surf.nl", 8, {13000000LL, 11000000LL, 12000000LL, 11000000LL, 8000000LL, 7000000LL, 7000000LL, 8000000LL}},
-    {"ripe.net", 8, {12000000LL, 9000000LL, 13000000LL, 11000000LL, 11000000LL, 7000000LL, 10000000LL, 12000000LL}},
-    {"surf.nl", 8, {12000000LL, 13000000LL, 6000000LL, 10000000LL, 9000000LL, 5000000LL, 8000000LL, 63000000LL}},
-    {"ripe.net", 4, {14000000LL, 14000000LL, 14000000LL, 227000000LL}},
-    {"ams-ix.nl", 3, {217000000LL, 13000000LL, 227000000LL}},
-    {"surf.nl", 6, {11000000LL, 11000000LL, 9000000LL, 12000000LL, 8000000LL, 193000000LL}},
-    {"ripe.net", 7, {15000000LL, 14000000LL, 16000000LL, 13000000LL, 9000000LL, 7000000LL, 222000000LL}},
-    {"surf.nl", 4, {10000000LL, 11000000LL, 10000000LL, 227000000LL}},
-    {"ripe.net", 3, {16000000LL, 228000000LL, 10000000LL}},
-    {"nos.nl", 3, {8000000LL, 222000000LL, 9000000LL}},
+  // run -- one clean round per server, then spike rounds.
+  static const struct { int n; long long rtt[MAX_POLLS]; } live[] = {
+    {8, {13000000LL, 14000000LL, 13000000LL, 11000000LL, 11000000LL, 10000000LL, 10000000LL, 11000000LL}},
+    {8, {15000000LL, 11000000LL, 15000000LL, 11000000LL, 11000000LL, 7000000LL, 9000000LL, 10000000LL}},
+    {8, {13000000LL, 11000000LL, 12000000LL, 11000000LL, 8000000LL, 7000000LL, 7000000LL, 8000000LL}},
+    {8, {12000000LL, 9000000LL, 13000000LL, 11000000LL, 11000000LL, 7000000LL, 10000000LL, 12000000LL}},
+    {8, {12000000LL, 13000000LL, 6000000LL, 10000000LL, 9000000LL, 5000000LL, 8000000LL, 63000000LL}},
+    {4, {14000000LL, 14000000LL, 14000000LL, 227000000LL}},
+    {3, {217000000LL, 13000000LL, 227000000LL}},
+    {6, {11000000LL, 11000000LL, 9000000LL, 12000000LL, 8000000LL, 193000000LL}},
+    {7, {15000000LL, 14000000LL, 16000000LL, 13000000LL, 9000000LL, 7000000LL, 222000000LL}},
+    {4, {10000000LL, 11000000LL, 10000000LL, 227000000LL}},
+    {3, {16000000LL, 228000000LL, 10000000LL}},
+    {3, {8000000LL, 222000000LL, 9000000LL}},
   };
   {
       int res_viol = 0, jstat_viol = 0, est_viol = 0;
@@ -117,9 +117,9 @@ int main(void) {
       hist[hist_n - 1].t = 1e9 + b * 60.0;   // fixed round spacing
       if (dabs(e.offset - 0.002) > 0.020) est_viol++;
     }
-    check("live boe replay: resolution never finer than max-min jitter", res_viol == 0);
-    check("live boe replay: jitter_stat spike handling", jstat_viol == 0);
-    check("live boe replay: estimate stays at the measured 2 ms", est_viol == 0);
+    check("live replay: resolution never finer than max-min jitter", res_viol == 0);
+    check("live replay: jitter_stat spike handling", jstat_viol == 0);
+    check("live replay: estimate stays at the measured 2 ms", est_viol == 0);
   }
 
   // Fuzz: 300 rounds over 3 servers with wild RTT spikes. A round whose

@@ -1074,8 +1074,8 @@ static void confirm_startup(void) {
 // Measure all servers once and combine them into one offset and resolution:
 // the least-jitter server (the primary) is bisected at full precision, the
 // peers at a coarser precision since their offsets only feed the consensus.
-// Each offset is smoothed over its per-server history before consensus.
-// Returns 0 on success, -1 when no usable time was obtained.
+// The consensus offset is then smoothed once over its own history. Returns
+// 0 on success, -1 when no usable time was obtained.
 static int poll_servers(int argc, char *argv[], int precision,
   double *avgtime, long long *resolution, double *min_rtt,
   int *valid_servers) {
@@ -1114,14 +1114,15 @@ static int poll_servers(int argc, char *argv[], int precision,
       continue;
     }
     jitter_note(i, jitter);
-    // Smooth the offset over this server's sample history
-    struct estimate e = history_push(i, ts.offset);
+    // Keep the raw offset for consensus; the per-server history is only
+    // used for history_spread scoring. Smoothing happens once, on the
+    // consensus offset below.
+    history_push(i, ts.offset);
     if (verbose)
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
-        urls[i], to_ms(e.offset), to_ms(ts.rtt), to_ms(jitter),
+        urls[i], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
         to_ms((double)ts.resolution / NS_SEC));
     ts.url = urls[i];
-    ts.offset = e.offset;
     samples[valid_samples++] = ts;
   }
 
@@ -1144,9 +1145,11 @@ static int poll_servers(int argc, char *argv[], int precision,
   *resolution    = used_res;   // coarsest of the servers that survived consensus
   *valid_servers = used;
 
-  // The consensus offset feeds its own history: its Theil-Sen slope is the
-  // drift estimate, robust across all servers (not just the primary)
+  // Smooth the consensus offset over its own history, once: the filtered
+  // estimate is what gets applied, and its Theil-Sen slope is the drift
+  // estimate, robust across all servers
   struct estimate ce = history_push(CONSENSUS_HIST, *avgtime);
+  *avgtime = ce.offset;
   drift_slope = ce.slope;
   drift_slope_valid = hist_n[CONSENSUS_HIST] >= HISTORY_MIN_TS;
   return 0;

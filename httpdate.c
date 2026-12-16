@@ -74,9 +74,10 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // Rounds of history before the Theil-Sen fit is trusted: below this the
 // estimate is the median of raw offsets. Tune here.
 #define HISTORY_MIN_TS 5
-// RTT samples kept per bisection/sanity round: 1 warm-up + one per poll,
-// and precision is capped at 9 by parse_args
-#define MAX_POLLS 12
+// -p is capped at MAX_PRECISION (parse_args); each bisection keeps the
+// warm-up RTT plus one per poll, so this is the exact sample count
+#define MAX_PRECISION 9
+#define MAX_POLLS (1 + MAX_PRECISION)
 // Samples farther than this many MADs from the median are outliers
 #define MAD_THRESHOLD 3.0
 
@@ -957,7 +958,7 @@ static int parse_args(int argc, char *argv[]) {
         char *endptr;
         precision = (int)strtol(optarg, &endptr, 10);
         if (endptr == optarg || *endptr != '\0' ||
-            precision < 1 || precision > 9) {
+            precision < 1 || precision > MAX_PRECISION) {
           fprintf(stderr, "Error: precision must be between 1 and 9\n");
           exit(1);
         }

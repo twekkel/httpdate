@@ -1073,6 +1073,7 @@ static int poll_servers(int argc, char *argv[], int precision,
       first = i;
   }
 
+  long long primary_res = 0;
   for (int i = 0; i < n_urls; i++) {
     // Peers only feed the consensus, so bisect them coarser than the primary
     int p = i == first ? precision
@@ -1094,6 +1095,7 @@ static int poll_servers(int argc, char *argv[], int precision,
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
         urls[i], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
         to_ms((double)ts.resolution / NS_SEC));
+    if (i == first) primary_res = ts.resolution;
     ts.url = urls[i];
     samples[valid_samples++] = ts;
   }
@@ -1114,7 +1116,9 @@ static int poll_servers(int argc, char *argv[], int precision,
     print_log(1, "No servers passed consensus filters");
     return -1;
   }
-  *resolution    = used_res;   // coarsest of the servers that survived consensus
+  // The primary's resolution is what the clock is steered to; the consensus
+  // resolution only serves as fallback when the primary poll failed
+  *resolution    = primary_res > 0 ? primary_res : used_res;
   *valid_servers = used;
 
   // Smooth the consensus offset over its own history, once: the filtered

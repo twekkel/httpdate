@@ -102,9 +102,12 @@ run_case "garbage Date rejected, good server used"   125 "unknown time format" $
 run_case "missing Date rejected, good server used"   125 "no valid timestamp" $ND $G0
 fail_case "all servers with invalid Date -> failure" "No suitable servers available" $BD $ND
 
-# A clock past the sanity limit (+-1000 s) is ignored outright
+# A clock past the sanity limit (+-1000 s) is ignored outright; -t disables
+# that guard, so the huge offset is then accepted (one-shot mode never
+# touches the clock, so this is safe to test)
 run_case "huge clock ignored by sanity check" 125 "exceeds 1000 s" $HU $G0
 fail_case "huge clock alone -> failure" "No suitable servers available" $HU
+run_case "-t disables the sanity check" 2001000 - -t $HU
 
 # Daemon mode in the foreground: first round completes, then it sleeps
 T=6 run_case "daemon foreground (-F) first round" 125 - -F $G0

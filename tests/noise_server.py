@@ -2,7 +2,8 @@
 # Synthetic HTTP server for the httpdate test suite: answers HEAD with a Date
 # stamped at request receipt, plus a mode-dependent delay or clock skew:
 #   good     no delay              jitter   random 0-50 ms
-#   spike    35% get 200-250 ms   alt      alternating 20/240 ms
+#   spike    35% get 200-250 ms   spike1   exactly one 250 ms, on request 9
+#   alt      alternating 20/240 ms
 #   badclock Date +5 s             huge     Date +2000 s (past the sanity limit)
 #   baddate  unparseable Date      nodate   no Date header
 #   hang     never responds
@@ -23,6 +24,10 @@ class H(http.server.BaseHTTPRequestHandler):
             time.sleep(0.24 if N[0] % 2 == 0 else 0.02)
         elif MODE == "spike" and random.random() < 0.35:
             time.sleep(0.2 + random.random() * 0.05)
+        elif MODE == "spike1":
+            N[0] += 1
+            if N[0] == 9:
+                time.sleep(0.25)
         elif MODE == "jitter":
             time.sleep(random.random() * 0.05)
         self.send_response_only(200)   # send_response would auto-add a valid Date

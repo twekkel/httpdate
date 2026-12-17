@@ -95,6 +95,8 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // warm-up RTT plus one per poll, so this is the exact sample count
 #define MAX_PRECISION 9
 #define MAX_POLLS (1 + MAX_PRECISION)
+// Retries per poll when the RTT spikes above the current bisection step
+#define POLL_RETRIES 1
 // Samples farther than this many MADs from the median are outliers
 #define MAD_THRESHOLD 3.0
 
@@ -399,8 +401,8 @@ static double jitter_stat(const long long rtts[], int n, long long min_ns) {
 
 // Measure the offset of one server by bisecting the local second boundary.
 // *resolution receives the uncertainty of the offset (never finer than the
-// RTT jitter), *jitter the robust RTT spread of the scored polls. Returns 0
-// on success, -1 on failure.
+// robust RTT jitter), *jitter the robust RTT spread of the scored polls.
+// Returns 0 on success, -1 on failure.
 static int bisect(const char *url, int precision, double *offset, double *rtt,
   long long *resolution, double *jitter) {
   CURL *curl = NULL;
@@ -438,6 +440,8 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     if (verbose > 1)
       print_log(0, "bisect: %i, when: %09lli", polls, when);
 
+    int retries = POLL_RETRIES;
+  retry:
     // Wait till we reach the desired time, "when" - latency; compensate with
     // the minimum RTT seen so far, so one spiked poll cannot misplace the
     // next one
@@ -470,6 +474,15 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
     // rtt_ns contains round trip time in nanoseconds
     rtt_ns = get_rtt(curl);
+    // A spiked poll arrives late enough to cross the second boundary, so its
+    // tick is unreliable and it would stop the walk below; retry the same
+    // "when" (next second) instead of counting the sample
+    if (rtt_ns - min_ns > llabs(nap) && retries > 0) {
+      retries--;
+      if (verbose > 1)
+        print_log(0, "%s poll spiked %lld ms, retrying", url, rtt_ns / 1000000L);
+      goto retry;
+    }
     rtts[rn++] = rtt_ns;
     if (rtt_ns < min_ns) min_ns = rtt_ns;
     if (rtt_ns > max_ns) max_ns = rtt_ns;
@@ -529,9 +542,12 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
   for (int j = rn - js + 1; j < rn; j++)
     if (rtts[j] < jmin) jmin = rtts[j];
   *jitter = jitter_stat(rtts + rn - js, js, jmin);
-  // Never report a finer resolution than the jitter
+  // Never report a finer resolution than the robust jitter; the raw
+  // max-min spread is dominated by single spiked polls, so it only stops
+  // the bisection above
   long long res_ns = NS_SEC >> polls;
-  if (max_ns - min_ns > res_ns) res_ns = max_ns - min_ns;
+  long long jit_ns = (long long)(*jitter * NS_SEC);
+  if (jit_ns > res_ns) res_ns = jit_ns;
   *resolution = res_ns;
 
   ret = 0;

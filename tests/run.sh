@@ -15,7 +15,7 @@ PASS=0; FAIL=0; SKIP=0
 G0=http://127.0.0.1:8941; G1=http://127.0.0.1:8942; JU=http://127.0.0.1:8943
 SP=http://127.0.0.1:8944; BC=http://127.0.0.1:8945; HG=http://127.0.0.1:8946
 AL=http://127.0.0.1:8947; BD=http://127.0.0.1:8948; ND=http://127.0.0.1:8949
-HU=http://127.0.0.1:8950
+HU=http://127.0.0.1:8950; SP1=http://127.0.0.1:8951
 
 cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; }
 trap cleanup EXIT
@@ -76,7 +76,8 @@ err_case "-v prints version" "httpdate version" -v
 
 start good 8941; start good 8942; start jitter 8943; start spike 8944
 start badclock 8945; start alt 8947; start baddate 8948; start nodate 8949; start huge 8950
-for p in 8941 8942 8943 8944 8945 8947 8948 8949 8950; do   # wait until they answer (~5 s max)
+start spike1 8951
+for p in 8941 8942 8943 8944 8945 8947 8948 8949 8950 8951; do   # wait until they answer (~5 s max)
   i=0; while [ $i -lt 25 ] && ! curl -sI --max-time 1 "http://127.0.0.1:$p" >/dev/null 2>&1; do
     i=$((i+1)); sleep 0.2
   done
@@ -91,6 +92,7 @@ run_case "bad clock as peer -> rejected"          125 "Dropping outlier" $G0 $G1
 run_case "jittery primary at -p 9"               250 - -p 9 $AL $G0 $G1
 run_case "jittery primary, consensus still fine" 125 - $JU $G0
 run_case "jitter/spike peers handled"              125 - $G0 $SP $JU
+run_case "spiked poll retried, full -p 9 kept"     125 "retrying" -d -p 9 $SP1
 
 start hang 8946
 run_case "unresponsive server skipped"           125 - $HG $G0

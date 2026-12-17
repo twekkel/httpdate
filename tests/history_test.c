@@ -41,8 +41,10 @@ static void fuzz(int n_servers, unsigned long long seed) {
         if (rtt[j] < mn) mn = rtt[j];
         if (rtt[j] > mx) mx = rtt[j];
       }
+      double jstat = jitter_stat(rtt, n, mn);
       long long res = NS_SEC >> n;
-      if (mx - mn > res) res = mx - mn;                // resolution floor
+      long long jit_ns = (long long)(jstat * NS_SEC);
+      if (jit_ns > res) res = jit_ns;   // resolution floor: robust jitter, not max-min
       double off = truth + (double)((long)(RND() % 7) - 3) * 0.001;
       if (mx - mn >= 50000000LL && round - last_corrupt[s] >= HISTORY_LEN) {
         off += 0.05 + (double)(RND() % 400) * 0.001;   // corrupted bit
@@ -51,13 +53,12 @@ static void fuzz(int n_servers, unsigned long long seed) {
       int big = 0;   // polls spiked >= 20 ms above the minimum
       for (int j = 0; j < n; j++)
         if (rtt[j] - mn >= 20000000LL) big++;
-      double jstat = jitter_stat(rtt, n, mn);
       if (jstat > (double)(mx - mn) * 1e-9 + 1e-12) jstat_viol++;  // +eps: 1e-9 roundtrip
       // when spikes are a minority of the polls the median must ignore
       // them; only a mostly-spiked round may report large jitter
       if (2 * big < n && jstat > 0.020) jstat_viol++;
       long long want = NS_SEC >> n;
-      if (mx - mn > want) want = mx - mn;
+      if (jit_ns > want) want = jit_ns;
       if (res != want) res_viol++;
       ts[s] = (struct timesample){ names[s], off, (double)(mn + mx) / 2e9, res };
     }
@@ -216,19 +217,18 @@ int main(void) {
     history_clear_all();   // the sections above left samples in the history
     for (unsigned b = 0; b < sizeof live / sizeof *live; b++) {
       int n = live[b].n;
-      long long mn = live[b].rtt[0], mx = mn;
-      for (int j = 0; j < n; j++) {
+      long long mn = live[b].rtt[0];
+      for (int j = 0; j < n; j++)
         if (live[b].rtt[j] < mn) mn = live[b].rtt[j];
-        if (live[b].rtt[j] > mx) mx = live[b].rtt[j];
-      }
       int big = 0;   // polls spiked >= 50 ms above the minimum
       for (int j = 0; j < n; j++)
         if (live[b].rtt[j] - mn >= 50000000LL) big++;
       double jstat = jitter_stat(live[b].rtt, n, mn);
       long long res = NS_SEC >> n;
-      if (mx - mn > res) res = mx - mn;   // resolution floor, as in bisect
+      long long jit_ns = (long long)(jstat * NS_SEC);
+      if (jit_ns > res) res = jit_ns;   // resolution floor, as in bisect
       long long want = NS_SEC >> n;
-      if (mx - mn > want) want = mx - mn;
+      if (jit_ns > want) want = jit_ns;
       if (res != want) res_viol++;
       // one spike is rejected by the median; a mostly-spiked round is
       // honestly reported as jittery
@@ -237,7 +237,7 @@ int main(void) {
       e = history_push(0.002, 1e9 + b * 60.0);   // fixed round spacing
       if (dabs(e.offset - 0.002) > 0.020) est_viol++;
     }
-    check("live replay: resolution never finer than max-min jitter", res_viol == 0);
+    check("live replay: resolution never finer than robust jitter", res_viol == 0);
     check("live replay: jitter_stat spike handling", jstat_viol == 0);
     check("live replay: estimate stays at the measured 2 ms", est_viol == 0);
   }

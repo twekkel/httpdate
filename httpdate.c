@@ -53,6 +53,16 @@
 #define USAGE_METRICS  ""
 #endif
 
+// Same pattern for the NTP server (-S): always accepted in the optstring so
+// builds without WITH_NTP reject it with a clear error
+#ifdef WITH_NTP
+#define USAGE_NTP "S"
+#define HELP_NTP  "  -S    run a minimal NTP server (daemon mode)\n"
+#else
+#define USAGE_NTP ""
+#define HELP_NTP  ""
+#endif
+
 enum sync_mode {
   SYNC_MODE_NONE,
   SYNC_MODE_SET,
@@ -104,6 +114,16 @@ static int server_jitter_n[MAX_URLS];
 static double drift_slope = 0.0;
 static bool drift_slope_valid = false;
 
+// Append v to a HISTORY_LEN ring, dropping the oldest entry when full
+static void ring_push(void *ring, size_t elem, int *n, const void *v) {
+  char *r = ring;
+  if (*n == HISTORY_LEN)
+    memmove(r, r + elem, (HISTORY_LEN - 1) * elem);
+  else
+    (*n)++;
+  memcpy(r + (*n - 1) * elem, v, elem);
+}
+
 // A clock step invalidates all stored offsets: they were measured against
 // the old clock. Slews are gradual: shift the stored samples by what was
 // applied instead (done in update_clock).
@@ -138,12 +158,8 @@ static struct estimate history_push(double offset, double t) {
   // training the regression on the old clock for HISTORY_LEN rounds.
   if (hist_n > 0 && dabs(offset - hist[hist_n - 1].offset) > HISTORY_JUMP)
     history_clear_all();
+  ring_push(hist, sizeof *hist, &hist_n, &(struct sample){ t, offset });
   struct sample *h = hist;
-  if (hist_n == HISTORY_LEN)
-    memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
-  else
-    hist_n++;
-  h[hist_n - 1] = (struct sample){ t, offset };
 
   int n = hist_n;
   double offs[HISTORY_LEN];
@@ -180,11 +196,7 @@ static struct estimate history_push(double offset, double t) {
 
 // Record one round's jitter into the server's ring
 static void jitter_note(int i, double j) {
-  if (server_jitter_n[i] == HISTORY_LEN)
-    memmove(server_jitter[i], server_jitter[i] + 1, (HISTORY_LEN - 1) * sizeof **server_jitter);
-  else
-    server_jitter_n[i]++;
-  server_jitter[i][server_jitter_n[i] - 1] = j;
+  ring_push(server_jitter[i], sizeof **server_jitter, &server_jitter_n[i], &j);
 }
 
 // Median jitter over a server's recent rounds; -1 if no measurements yet
@@ -198,10 +210,7 @@ static double server_median_jitter(int i) {
   return tmp[n / 2];
 }
 
-// Primary score: median jitter over recent rounds; -1 if no measurements yet
-static double server_score(int i) {
-  return server_median_jitter(i);
-}
+
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
 static volatile sig_atomic_t ntp_died = 0;   // set when the NTP child exits
@@ -372,9 +381,8 @@ static void setup_curl_handle(CURL *curl, struct curl_slist **list, const char *
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
   }
 
-  if (verbose > 2) {
+  if (verbose > 2)
     curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
-  }
 }
 
 // Robust round jitter: median of (rtt - min) over the scored requests, so
@@ -493,10 +501,9 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     }
     prev_offset = sec_offset;
 
-    if (verbose > 1) {
+    if (verbose > 1)
       print_log(0, "%-25s %s (%lld ms) => %lld", url, remotetime,
         rtt_ns / 1000000L, sec_offset);
-    }
 
     when += nap;
 
@@ -568,16 +575,12 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   // agreeing samples MAD is 0 and the threshold would drop valid samples,
   // so floor it at the median resolution (median in ns, converted once)
   double threshold = MAD_THRESHOLD * mad;
-  long long res[MAX_URLS];
+  // Resolutions are ns, so they fit a double exactly: reuse tmp (its MAD
+  // contents are no longer needed) to find the median via insert_sort
   for (int j = 0; j < valid_samples; j++)
-    res[j] = samples[j].resolution;
-  for (int j = 1; j < valid_samples; j++) {
-    long long k = res[j];
-    int i = j - 1;
-    while (i >= 0 && res[i] > k) { res[i + 1] = res[i]; i--; }
-    res[i + 1] = k;
-  }
-  double res_floor = (double)res[valid_samples / 2] / NS_SEC;
+    tmp[j] = (double)samples[j].resolution;
+  insert_sort(tmp, valid_samples);
+  double res_floor = tmp[valid_samples / 2] / NS_SEC;
   if (threshold < res_floor) threshold = res_floor;
 
   double weighted_sum = 0.0;
@@ -612,11 +615,7 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
 
 static void show_help(void) {
   printf("httpdate version "VERSION"\n"
-#ifdef WITH_NTP
-         "Usage: httpdate [-46acdDFhnsStvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
-#else
-         "Usage: httpdate [-46acdDFhnstvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
-#endif
+         "Usage: httpdate [-46acdDFhn" USAGE_NTP "stvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
          "  -4    force IPv4 resolution\n"
          "  -6    force IPv6 resolution\n"
          "  -a    adjust time gradually\n"
@@ -632,9 +631,7 @@ static void show_help(void) {
          "  -p    precision (1..9, default: %d)\n"
          "  -P    use proxy server (e.g., http://proxy:port or host:port)\n"
          "  -s    set time\n"
-#ifdef WITH_NTP
-         "  -S    run a minimal NTP server (daemon mode)\n"
-#endif
+         HELP_NTP
          "  -t    disable time sanity check (limit: %ld s)\n"
          "  -v    show version\n"
          "  -x    adjust time and frequency to correct clock drift (daemon mode)\n",
@@ -1105,7 +1102,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   // server with the best history.
   int first = 0;
   for (int i = 1; i < n_urls; i++) {
-    double si = server_score(i), sf = server_score(first);
+    double si = server_median_jitter(i), sf = server_median_jitter(first);
     if (si >= 0 && (sf < 0 || si < sf))
       first = i;
   }

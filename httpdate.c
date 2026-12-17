@@ -1099,7 +1099,7 @@ static int poll_servers(int argc, char *argv[], int precision,
 
   *valid_servers = 0;
 
-  // Most reliable = lowest score (median jitter + history spread); before
+  // Most reliable = lowest score (median jitter); before
   // the first round there is no data, so start with the first URL. A
   // strictly lower score elsewhere wins, so the primary moves to the
   // server with the best history.

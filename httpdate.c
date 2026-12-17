@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +75,12 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // Rounds of history before the Theil-Sen fit is trusted: below this the
 // estimate is the median of raw offsets. Tune here.
 #define HISTORY_MIN_TS 5
+// A consensus jump larger than this between rounds is an external clock
+// step, not drift (500 PPM over the longest sleep is ~8 s): start over
+#define HISTORY_JUMP 60.0
+// Jitter scores are computed from this many of the most recent polls, so
+// servers bisected at different precisions stay comparable
+#define JITTER_SAMPLES 4
 // -p is capped at MAX_PRECISION (parse_args); each bisection keeps the
 // warm-up RTT plus one per poll, so this is the exact sample count
 #define MAX_PRECISION 9
@@ -106,27 +113,37 @@ static void history_clear_all(void) {
 }
 
 static double now_s(void) {
+  // CLOCK_REALTIME, not MONOTONIC: offsets are measured against the wall
+  // clock, so their timestamps must be wall-clock too; an external step is
+  // caught as a history jump in history_push
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec / NS_SEC;
 }
 
-// Record one measurement of server i and return the history-based estimate:
-// the lower median of the raw offsets while the history is short (a Theil-Sen
-// fit needs HISTORY_MIN_TS samples to reject a spike), then the Theil-Sen
-// median-slope fit evaluated at the median sample time, so a spike on the
-// newest round has no leverage. estimate.slope is
-// the offset change per second (the clock's fractional frequency); it is only
-// meaningful once the Theil-Sen fit is used.
+// Record one consensus measurement taken at time t and return the
+// history-based estimate: the lower median of the raw offsets while the
+// history is short (a Theil-Sen fit needs HISTORY_MIN_TS samples to reject
+// a spike), then the Theil-Sen median-slope fit evaluated at t, the newest
+// sample's time, so a spike on the newest round has no leverage and a
+// constant drift does not bias the estimate by half the window.
+// estimate.slope is the offset change per second (the clock's fractional
+// frequency); it is only meaningful once the Theil-Sen fit is used.
 struct estimate { double offset, slope; };
 
-static struct estimate history_push(double offset) {
+static struct estimate history_push(double offset, double t) {
+  // An external step of the wall clock (admin, VM resume) shifts all later
+  // offsets by the step amount, invalidating the stored samples just like
+  // our own set_clock does. Detect the jump and start over instead of
+  // training the regression on the old clock for HISTORY_LEN rounds.
+  if (hist_n > 0 && dabs(offset - hist[hist_n - 1].offset) > HISTORY_JUMP)
+    history_clear_all();
   struct sample *h = hist;
   if (hist_n == HISTORY_LEN)
     memmove(h, h + 1, (HISTORY_LEN - 1) * sizeof *h);
   else
     hist_n++;
-  h[hist_n - 1] = (struct sample){ now_s(), offset };
+  h[hist_n - 1] = (struct sample){ t, offset };
 
   int n = hist_n;
   double offs[HISTORY_LEN];
@@ -152,15 +169,13 @@ static struct estimate history_push(double offset) {
     return (struct estimate){ offs[(n - 1) / 2], 0.0 };
   insert_sort(slopes, ns);
   double slope = slopes[ns / 2];
-  double inter[HISTORY_LEN], times[HISTORY_LEN];
-  for (int j = 0; j < n; j++) {
+  double inter[HISTORY_LEN];
+  for (int j = 0; j < n; j++)
     inter[j] = h[j].offset - slope * h[j].t;
-    times[j] = h[j].t;
-  }
   insert_sort(inter, n);
-  insert_sort(times, n);
-  // Evaluate at the median sample time, so the newest round has no leverage
-  return (struct estimate){ inter[n / 2] + slope * times[n / 2], slope };
+  // Evaluate at the newest sample's time: median slope and intercept stay
+  // robust against a spike there, and the estimate is current, not lagging
+  return (struct estimate){ inter[n / 2] + slope * t, slope };
 }
 
 // Record one round's jitter into the server's ring
@@ -299,7 +314,10 @@ static double clampd(double v, double lo, double hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static int adjust_freq(double drift, double confidence) {
+// Apply a frequency correction for drift, weighted by confidence; *applied
+// gets the actual kernel freq change in 65536ths-of-ppm units (after the
+// clamps), so the caller can rebase the history
+static int adjust_freq(double drift, double confidence, long *applied) {
   struct timex tmx = {0};
 
   if (adjtimex(&tmx) < 0) {
@@ -315,6 +333,7 @@ static int adjust_freq(double drift, double confidence) {
 
   double max_delta = (double)MAX_PPM * 65536.0;
   long delta = (long)clampd(target, -max_delta, max_delta);
+  long before = tmx.freq;
   tmx.freq = (long)clampd((double)(tmx.freq + delta), -MAX_DRIFT, MAX_DRIFT);
   tmx.modes = MOD_FREQUENCY;
 
@@ -323,6 +342,7 @@ static int adjust_freq(double drift, double confidence) {
     return -1;
   }
 
+  if (applied) *applied = tmx.freq - before;
   print_log(0, "Set frequency %li", tmx.freq);
   return 0;
 }
@@ -345,8 +365,8 @@ struct session {
 };
 
 static void session_close(struct session *s) {
-  curl_slist_free_all(s->hdrs);
   curl_easy_cleanup(s->curl);
+  curl_slist_free_all(s->hdrs);   // the header list must outlive the handle
 }
 
 // Connect and issue one untimed request, so DNS, TCP and TLS setup are
@@ -435,10 +455,10 @@ static int poll_at(struct session *s, long long when, long long comp_ns,
   return 0;
 }
 
-// Robust round jitter: median of (rtt - min) over the round's requests.
-// max-min grows with the request count, which made short sanity checks look
-// quieter than full bisections when ranking servers; the median does not,
-// and one spiked poll cannot inflate it
+// Robust round jitter: median of (rtt - min) over the scored requests, so
+// one spiked poll cannot inflate it. bisect passes a fixed number of the
+// most recent polls (JITTER_SAMPLES): the median's distribution depends on
+// the sample count, and servers are polled at different precisions
 static double jitter_stat(const long long rtts[], int n, long long min_ns) {
   double d[MAX_POLLS];
   for (int j = 0; j < n; j++)
@@ -508,7 +528,13 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
   *offset = -(double)first_offset + 1.0 - (double)when / (double)NS_SEC;
   *rtt    = (double)total_ns / polls * 1e-9;
-  *jitter = jitter_stat(rtts, rn, min_ns);
+  // Score a fixed number of the most recent polls, so servers bisected at
+  // different precisions get comparable jitter scores
+  int js = rn < JITTER_SAMPLES ? rn : JITTER_SAMPLES;
+  long long jmin = rtts[rn - js];
+  for (int j = rn - js + 1; j < rn; j++)
+    jmin = min_ll(jmin, rtts[j]);
+  *jitter = jitter_stat(rtts + rn - js, js, jmin);
   // Never report a finer resolution than the jitter
   long long res = NS_SEC >> polls;
   if (max_ns - min_ns > res) res = max_ns - min_ns;
@@ -788,11 +814,20 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
     return interval < DEFAULT_MAX_SLEEP ? interval + 1 : interval;
   }
 
-  // Avoid bouncing between upper/lower limit when (almost) in sync
+  // Avoid bouncing between upper/lower limit when (almost) in sync; keep
+  // the undamped offset for the drift fallback below
+  double raw_avgtime = avgtime;
   if (dabs(avgtime) < 1.0 && sync_mode != SYNC_MODE_SET) avgtime /= 2;
 
   // Too large to slew (adjtime is ~0.5 ms/s): step instead of slewing
   if (is_slew_mode() && dabs(avgtime) > STEP_THRESHOLD) {
+    // In daemon mode, never step on a single round: one bogus Date from a
+    // lone server (within the sanity limit) would step the clock at once
+    if (daemon_mode && hist_n < 2) {
+      print_log(0, "Offset %lld ms over step threshold, waiting for a confirming round",
+        to_ms(avgtime));
+      return DEFAULT_MIN_SLEEP;
+    }
     int ret = set_clock(avgtime);
     if (ret == 0) {
       history_clear_all();   // stored offsets were measured against the old clock
@@ -820,15 +855,25 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
   if (daemon_mode && is_drift_mode()) {
     if (starttime) {
       // Calculate systematic clock drift: prefer the consensus history's
-      // regression slope (raw consensus offsets, so unaffected by the /2
-      // damping above); fall back to offset/elapsed with a single sample
+      // regression slope; fall back to the raw (undamped) offset over
+      // elapsed time with a single sample
       double elapsed = (double)(time(NULL) - starttime);
-      double drift = drift_slope_valid ? drift_slope : avgtime / elapsed;
+      double drift = drift_slope_valid ? drift_slope : raw_avgtime / elapsed;
       print_log(0, "Drift %.2f PPM, %.2f s/day", drift * 1e6, drift * 86400);
 
       // Adjust the clock frequency, weighted by elapsed time
-      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU)) < 0)
+      long freq_delta = 0;
+      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU), &freq_delta) < 0)
         print_log(1, "Frequency change failed");
+      else {
+        // The new rate changes future offsets: rebase the stored samples as
+        // if it had always been active, so the regression is not trained on
+        // the old clock rate for HISTORY_LEN rounds
+        double t_now = now_s();
+        double frac = (double)freq_delta / DRIFT_TO_FREQ;
+        for (int j = 0; j < hist_n; j++)
+          hist[j].offset -= frac * (hist[j].t - t_now);
+      }
     }
     starttime = time(NULL);
   }
@@ -1124,7 +1169,7 @@ static int poll_servers(int argc, char *argv[], int precision,
   // Smooth the consensus offset over its own history, once: the filtered
   // estimate is what gets applied, and its Theil-Sen slope is the drift
   // estimate, robust across all servers
-  struct estimate ce = history_push(*avgtime);
+  struct estimate ce = history_push(*avgtime, now_s());
   *avgtime = ce.offset;
   drift_slope = ce.slope;
   drift_slope_valid = hist_n >= HISTORY_MIN_TS;

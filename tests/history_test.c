@@ -80,13 +80,16 @@ static void fuzz(int n_servers, unsigned long long seed) {
           cons_rounds++;
         }
         // the history holds consensus offsets, smoothed once (as in
-        // poll_servers)
-        struct estimate ce = history_push(out);
-        hist[hist_n - 1].t = 1e9 + round * 60.0;   // fixed round spacing
+        // poll_servers); fixed round spacing (60 s), like a real daemon
+        struct estimate ce = history_push(out, 1e9 + round * 60.0);
         if (hist_n >= 2) {
           double err = dabs(ce.offset - truth);
           if (err > max_est_err) max_est_err = err;
-          if (err > 0.020) est_viol++;
+          // the estimate is evaluated at the newest sample, so the noisy
+          // slope is extrapolated over half the window: allow the max
+          // per-round offset spread (6 ms) times half the window in rounds
+          double bound = 0.020 + 0.006 * (HISTORY_LEN - 1) / 2.0;
+          if (err > bound) est_viol++;
         }
       }
     }
@@ -96,7 +99,7 @@ static void fuzz(int n_servers, unsigned long long seed) {
   check(name, jstat_viol == 0);
   snprintf(name, sizeof name, "fuzz n=%d: resolution floor exact, %d viol", n_servers, res_viol);
   check(name, res_viol == 0);
-  snprintf(name, sizeof name, "fuzz n=%d: history estimate within 20 ms (max %.1f ms, %d viol)",
+  snprintf(name, sizeof name, "fuzz n=%d: history estimate within extrapolated bound (max %.1f ms, %d viol)",
     n_servers, max_est_err * 1000.0, est_viol);
   check(name, est_viol == 0);
   snprintf(name, sizeof name, "fuzz n=%d: consensus within max(20 ms, res) (%d rounds, max %.1f ms, %d viol)",
@@ -110,15 +113,14 @@ int main(void) {
 
   // A +100 ms spike on the newest sample must not move the estimate much,
   // at any history length: median fallback below 5 samples, Theil-Sen
-  // evaluated at the median sample time from 5 on
+  // evaluated at the newest sample's time from 5 on
   for (int n = 2; n <= 8; n++) {
     history_clear_all();
     for (int k = 0; k < n; k++) {
       double off = (k == n - 1) ? 0.100 : 0.003 * ((k % 3) - 1);
-      e = history_push(off);
       // fixed round spacing (60 s), like a real daemon: the tight loop's
       // microsecond timestamps make the Theil-Sen slopes ill-conditioned
-      hist[hist_n - 1].t = 1e9 + k * 60.0;
+      e = history_push(off, 1e9 + k * 60.0);
     }
     char name[80];
     snprintf(name, sizeof name,
@@ -129,14 +131,29 @@ int main(void) {
   // A wildly wrong round (+500 ms) is stored but rejected by the fit
   history_clear_all();
   for (int k = 0; k < 6; k++)
-    e = history_push(0.001 * k);
-  e = history_push(0.5);
+    e = history_push(0.001 * k, 1e9 + k * 60.0);
+  e = history_push(0.5, 1e9 + 6 * 60.0);
   check("outlier round does not move the estimate", dabs(e.offset) <= 0.020);
+
+  // With a constant drift the estimate is evaluated at the newest sample's
+  // time, not lagging half a window behind (the median sample would report
+  // 3 ms here instead of 7 ms)
+  history_clear_all();
+  for (int k = 0; k < 8; k++)
+    e = history_push(0.001 * k, 1e9 + k * 60.0);
+  check("estimate is current, not half-window stale", dabs(e.offset - 0.007) < 1e-9);
+
+  // An external clock step (> HISTORY_JUMP) invalidates the whole history
+  history_clear_all();
+  for (int k = 0; k < 6; k++)
+    e = history_push(0.001 * k, 1e9 + k * 60.0);
+  e = history_push(120.0, 1e9 + 6 * 60.0);
+  check("external clock step clears the history", hist_n == 1);
 
   // The regression slope is only meaningful once the Theil-Sen fit is used
   history_clear_all();
   for (int k = 0; k < 4; k++)
-    e = history_push(0.001 * k);
+    e = history_push(0.001 * k, 1e9 + k * 60.0);
   check("slope is 0 below 5 samples", e.slope == 0.0);
 
   // Primary ranking is not sticky: one lucky quiet round among several
@@ -205,8 +222,7 @@ int main(void) {
       // honestly reported as jittery
       if ((big <= 1 && jstat > 0.008) || (big > 1 && jstat <= 0.05))
         jstat_viol++;
-      e = history_push(0.002);
-      hist[hist_n - 1].t = 1e9 + b * 60.0;   // fixed round spacing
+      e = history_push(0.002, 1e9 + b * 60.0);   // fixed round spacing
       if (dabs(e.offset - 0.002) > 0.020) est_viol++;
     }
     check("live replay: resolution never finer than max-min jitter", res_viol == 0);

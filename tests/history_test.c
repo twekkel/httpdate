@@ -187,6 +187,14 @@ int main(void) {
   check("jitter_stat ignores one spike (n=3)",
     jitter_stat(rtts3, 3, 10000000) == 0.0);
 
+  // Two servers disagreeing by more than 0.5 s: trust the lower RTT
+  {
+    struct timesample two[2] = {{"a", 0.1, 0.020, 1000000}, {"b", 0.9, 0.010, 1000000}};
+    double out = 0; int used = 0; long long ures = 0;
+    check("2-server >0.5 s disagreement picks lower RTT",
+      calculate_offset(two, 2, &out, &used, &ures) == 0 && out == 0.9 && used == 1);
+  }
+
   // Live RTT replay: bisection poll sequences captured from a production
   // run -- one clean round per server, then spike rounds.
   static const struct { int n; long long rtt[MAX_POLLS]; } live[] = {

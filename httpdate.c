@@ -1173,7 +1173,10 @@ int main(int argc, char *argv[]) {
   int precision = parse_args(argc, argv);
 
   start_run_mode();
-  curl_global_init(CURL_GLOBAL_DEFAULT);
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    print_log(1, "curl_global_init failed");
+    exit(1);
+  }
 
 #ifdef WITH_NTP
   if (ntp_server && start_ntp_server() < 0) {

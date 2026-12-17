@@ -273,7 +273,10 @@ static void handle_ntp_request(
 
   ssize_t sent = sendto(sockfd, &response, sizeof(response), 0, (const struct sockaddr *)client_addr, client_len);
   if (sent < 0) {
-    print_log(1, "sendto: %s", strerror(errno));
+    // A down network fails every sendto with ENETUNREACH/EHOSTUNREACH;
+    // that is transient, not worth one log line per packet
+    if (errno != ENETUNREACH && errno != EHOSTUNREACH)
+      print_log(1, "sendto: %s", strerror(errno));
   } else if ((size_t)sent != sizeof(response)) {
     print_log(1, "sendto: incomplete NTP response");
   }

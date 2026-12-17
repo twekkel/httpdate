@@ -1214,6 +1214,10 @@ int main(int argc, char *argv[]) {
     }
     if (next >= 0)
       interval = next;
+    else
+      // Failed round (network/DNS down): retry at the minimum interval
+      // instead of waiting out the current backoff, up to ~4.5 h
+      interval = DEFAULT_MIN_SLEEP;
 
     if (daemon_mode)
       sleep(1 << interval);

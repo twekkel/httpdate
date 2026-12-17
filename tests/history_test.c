@@ -56,7 +56,9 @@ static void fuzz(int n_servers, unsigned long long seed) {
       // when spikes are a minority of the polls the median must ignore
       // them; only a mostly-spiked round may report large jitter
       if (2 * big < n && jstat > 0.020) jstat_viol++;
-      if (res != max_ll(NS_SEC >> n, mx - mn)) res_viol++;
+      long long want = NS_SEC >> n;
+      if (mx - mn > want) want = mx - mn;
+      if (res != want) res_viol++;
       ts[s] = (struct timesample){ names[s], off, (double)(mn + mx) / 2e9, res };
     }
     // assert the consensus only when at most one server is corrupted
@@ -208,8 +210,8 @@ int main(void) {
       int n = live[b].n;
       long long mn = live[b].rtt[0], mx = mn;
       for (int j = 0; j < n; j++) {
-        mn = min_ll(mn, live[b].rtt[j]);
-        mx = max_ll(mx, live[b].rtt[j]);
+        if (live[b].rtt[j] < mn) mn = live[b].rtt[j];
+        if (live[b].rtt[j] > mx) mx = live[b].rtt[j];
       }
       int big = 0;   // polls spiked >= 50 ms above the minimum
       for (int j = 0; j < n; j++)
@@ -217,7 +219,9 @@ int main(void) {
       double jstat = jitter_stat(live[b].rtt, n, mn);
       long long res = NS_SEC >> n;
       if (mx - mn > res) res = mx - mn;   // resolution floor, as in bisect
-      if (res != max_ll(NS_SEC >> n, mx - mn)) res_viol++;
+      long long want = NS_SEC >> n;
+      if (mx - mn > want) want = mx - mn;
+      if (res != want) res_viol++;
       // one spike is rejected by the median; a mostly-spiked round is
       // honestly reported as jittery
       if ((big <= 1 && jstat > 0.008) || (big > 1 && jstat <= 0.05))

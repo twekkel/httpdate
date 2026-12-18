@@ -7,7 +7,7 @@ httpdate \- Time synchronization via HTTP/HTTPS
 .SH "DESCRIPTION"
 Httpdate retrieves the date and time from the Date header of HTTP or HTTPS responses and compares it with the local clock. It uses libcurl, so it works through proxy servers and supports HTTPS.
 .P
-HTTP timestamps have a resolution of one second. To find the sub-second offset, httpdate queries each server several times at different positions within the second (see \fB\-p\fR) and locates the second boundary by bisection. With several servers, the median offset is used to discard 'false tickers'. The remaining offsets weighted by round-trip-time and jitter.
+HTTP timestamps have a resolution of one second. To find the sub-second offset, httpdate queries each server several times at different positions within the second (see \fB\-p\fR) and locates the second boundary by bisection. With several servers, the most reliable one (lowest jitter history, bisected finest) provides the offset; the others, polled coarser, only reject a 'false ticker' that disagrees beyond their resolution. The round offset is then smoothed over recent rounds with a robust regression. For the first few rounds, while no history exists yet, all servers are polled at full precision.
 .P
 By default httpdate only displays the offset and does not change the clock. Changing the clock requires root privileges.
 .P

@@ -561,9 +561,10 @@ cleanup:
 
 // *used_res gets the coarsest resolution among the samples that survived
 // the outlier filter, so the reported uncertainty describes the consensus,
-// not a dropped sample
+// not a dropped sample. If the primary (index primary, -1 for none) survives,
+// its offset leads the estimate.
 static int calculate_offset(struct timesample samples[], int valid_samples,
-  double *out, int *used_samples, long long *used_res) {
+  int primary, double *out, int *used_samples, long long *used_res) {
   // Two servers that disagree: trust the one with the lowest RTT
   if (valid_samples == 2 && dabs(samples[0].offset - samples[1].offset) > 0.5) {
     int best = samples[0].rtt < samples[1].rtt ? 0 : 1;
@@ -603,6 +604,7 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   double total_weight = 0.0;
   int used = 0;
   long long max_used_res = 0;
+  bool primary_used = false;
 
   for (int j = 0; j < valid_samples; j++) {
     if (dabs(samples[j].offset - median_offset) > threshold) {
@@ -612,6 +614,8 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
       continue;
     }
 
+    if (j == primary)
+      primary_used = true;
     // Weight by inverse RTT; the 1 ms floor avoids division by zero
     double weight = 1.0 / (samples[j].rtt + 0.001);
     weighted_sum += samples[j].offset * weight;
@@ -625,7 +629,9 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
 
   *used_samples = used;
   *used_res = max_used_res;
-  *out = weighted_sum / total_weight;
+  // The primary is bisected finest; the coarser peers cannot resolve a small
+  // offset, so they only reject false tickers and the primary leads
+  *out = primary_used ? samples[primary].offset : weighted_sum / total_weight;
   return 0;
 }
 
@@ -1124,9 +1130,12 @@ static int poll_servers(int argc, char *argv[], int precision,
   }
 
   long long primary_res = 0;
+  int primary_sample = -1;
   for (int i = 0; i < n_urls; i++) {
-    // Peers only feed the consensus, so bisect them coarser than the primary
-    int p = i == first ? precision
+    // While the history is being built there is no smoothing to catch a false
+    // ticker, so bisect everyone at full precision; afterwards peers only
+    // gate gross lies and are bisected coarser than the primary
+    int p = (i == first || hist_n < HISTORY_MIN_TS) ? precision
                        : (precision > DEFAULT_PRECISION ? DEFAULT_PRECISION : precision);
     struct timesample ts = {0};
     double jitter = 0.0;
@@ -1145,7 +1154,10 @@ static int poll_servers(int argc, char *argv[], int precision,
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
         urls[i], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
         to_ms((double)ts.resolution / NS_SEC));
-    if (i == first) primary_res = ts.resolution;
+    if (i == first) {
+      primary_res = ts.resolution;
+      primary_sample = valid_samples;
+    }
     ts.url = urls[i];
     samples[valid_samples++] = ts;
   }
@@ -1162,7 +1174,8 @@ static int poll_servers(int argc, char *argv[], int precision,
 
   int used = 0;
   long long used_res = 0;
-  if (calculate_offset(samples, valid_samples, avgtime, &used, &used_res) < 0) {
+  if (calculate_offset(samples, valid_samples, primary_sample,
+                       avgtime, &used, &used_res) < 0) {
     print_log(1, "No servers passed consensus filters");
     return -1;
   }

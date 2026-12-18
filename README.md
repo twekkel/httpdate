@@ -11,7 +11,7 @@ date -s "`curl --head -s https://example.com | grep -i "Date: " | cut -d' ' -f2-
 
 ### Better solution... httpdate
 
-`httpdate` is the modern successor to [`htpdate`](https://github.com/twekkel/htpdate). Like its predecessor, it synchronizes time using HTTP date headers, making it useful on networks where NTP is blocked but web access through HTTP or HTTPS proxies is permitted. Built with `libcurl`, it supports HTTP, HTTPS, HTTP/2, and proxy servers (including authentication). It refines time estimation through multi-server consensus, outlier filtering, and round-trip-time weighting, and includes optional clock-frequency drift compensation for continuous daemon operation.
+`httpdate` is the modern successor to [`htpdate`](https://github.com/twekkel/htpdate). Like its predecessor, it synchronizes time using HTTP date headers, making it useful on networks where NTP is blocked but web access through HTTP or HTTPS proxies is permitted. Built with `libcurl`, it supports HTTP, HTTPS, HTTP/2, and proxy servers (including authentication). It refines time estimation by trusting the most reliable server (lowest jitter, bisected finest) while the coarser-polled peers only reject false tickers, smoothing the estimate over recent rounds, and includes optional clock-frequency drift compensation for continuous daemon operation.
 
 ## Requirements
 

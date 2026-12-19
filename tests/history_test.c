@@ -68,7 +68,7 @@ static void fuzz(int n_servers, unsigned long long seed) {
       if (dabs(ts[s].offset - truth) > 0.02) bad++;
     if (bad <= 1) {
       double out; int used; long long used_res;
-      if (calculate_offset(ts, n_servers, &out, &used, &used_res) == 0) {
+      if (calculate_offset(ts, n_servers, -1, &out, &used, &used_res) == 0) {
         // the outlier is dropped, or kept only within the surviving
         // samples' resolution (the MAD threshold is floored there);
         // with 2 servers there is no MAD, only the 0.5 s disagreement
@@ -193,7 +193,7 @@ int main(void) {
     struct timesample two[2] = {{"a", 0.1, 0.020, 1000000}, {"b", 0.9, 0.010, 1000000}};
     double out = 0; int used = 0; long long ures = 0;
     check("2-server >0.5 s disagreement picks lower RTT",
-      calculate_offset(two, 2, &out, &used, &ures) == 0 && out == 0.9 && used == 1);
+      calculate_offset(two, 2, -1, &out, &used, &ures) == 0 && out == 0.9 && used == 1);
   }
 
   // Live RTT replay: bisection poll sequences captured from a production

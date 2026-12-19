@@ -57,7 +57,7 @@ Set (step) the clock immediately. Offsets are applied in full, also when smaller
 Run a minimal NTP server on UDP port 123 that serves the synchronized local time to NTP clients. Only valid in daemon mode (see \fB\-D\fR and \fB\-F\fR), because the NTP server needs a continuously synchronized clock. Binding port 123 requires root or the \fICAP_NET_BIND_SERVICE\fR capability. This option is only available when httpdate was built with NTP support (the default; build with \fBmake WITH_NTP=0\fR to exclude it).
 .TP
 .B \-t
-Disable the time sanity check (offsets exceeding 1000 s are ignored by default). Required to correct offsets larger than 1000 s, for example with a broken RTC.
+Disable the time sanity check (offsets exceeding 1000 s are ignored by default). Required to correct offsets larger than 1000 s, for example with a broken RTC. In daemon mode the clock is then also stepped on the first poll round, without waiting for a confirming round.
 .TP
 .B \-v
 Show version information.

@@ -833,8 +833,10 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
   // Too large to slew (adjtime is ~0.5 ms/s): step instead of slewing
   if (is_slew_mode() && dabs(avgtime) > STEP_THRESHOLD) {
     // In daemon mode, never step on a single round: one bogus Date from a
-    // lone server (within the sanity limit) would step the clock at once
-    if (daemon_mode && hist_n < 2) {
+    // lone server (within the sanity limit) would step the clock at once.
+    // -t disables the sanity check, and with it this guard: the operator
+    // accepted arbitrary offsets, so the first round already steps
+    if (daemon_mode && sanity_mode && hist_n < 2) {
       print_log(0, "Offset %lld ms over step threshold, waiting for a confirming round",
         to_ms(avgtime));
       return DEFAULT_MIN_SLEEP;

@@ -114,6 +114,11 @@ run_case "-t disables the sanity check" 2001000 - -t $HU
 # Daemon mode in the foreground: first round completes, then it sleeps
 T=6 run_case "daemon foreground (-F) first round" 125 - -F $G0
 
+# A >1 s offset in daemon mode waits for a confirming round before stepping;
+# the guard blocks the step itself, so this never touches the clock
+T=6 run_case "daemon waits for confirming round over step threshold" 6000 \
+  "waiting for a confirming round" -F $BC
+
 # Metrics: -M writes httpdate.prom atomically; a failed poll reports NaN
 MET=/tmp/httpdate_met; rm -rf $MET; mkdir $MET
 timeout 90 $BIN -d -M $MET $G0 >$OUT 2>&1

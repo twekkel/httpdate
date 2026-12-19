@@ -44,23 +44,13 @@
 #define NS_SEC                  1000000000L
 #define VERSION                 "1.2.0"
 
-// Prometheus metrics (-M) are a build-time feature, like the NTP server.
-// -M is always accepted in the optstring so builds without WITH_METRICS can
-// reject it with a clear error; the usage text only shows it when compiled in
+// Prometheus metrics (-M) are a build-time feature, like the NTP server
 #ifdef WITH_METRICS
+#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  " [-M dir]"
 #else
+#define OPTSTR_METRICS ""
 #define USAGE_METRICS  ""
-#endif
-
-// Same pattern for the NTP server (-S): always accepted in the optstring so
-// builds without WITH_NTP reject it with a clear error
-#ifdef WITH_NTP
-#define USAGE_NTP "S"
-#define HELP_NTP  "  -S    run a minimal NTP server (daemon mode)\n"
-#else
-#define USAGE_NTP ""
-#define HELP_NTP  ""
 #endif
 
 enum sync_mode {
@@ -637,7 +627,11 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
 
 static void show_help(void) {
   printf("httpdate version "VERSION"\n"
-         "Usage: httpdate [-46acdDFhn" USAGE_NTP "stvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
+#ifdef WITH_NTP
+         "Usage: httpdate [-46acdDFhnsStvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
+#else
+         "Usage: httpdate [-46acdDFhnstvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
+#endif
          "  -4    force IPv4 resolution\n"
          "  -6    force IPv6 resolution\n"
          "  -a    adjust time gradually\n"
@@ -653,7 +647,9 @@ static void show_help(void) {
          "  -p    precision (1..9, default: %d)\n"
          "  -P    use proxy server (e.g., http://proxy:port or host:port)\n"
          "  -s    set time\n"
-         HELP_NTP
+#ifdef WITH_NTP
+         "  -S    run a minimal NTP server (daemon mode)\n"
+#endif
          "  -t    disable time sanity check (limit: %ld s)\n"
          "  -v    show version\n"
          "  -x    adjust time and frequency to correct clock drift (daemon mode)\n",
@@ -950,7 +946,7 @@ static int parse_args(int argc, char *argv[]) {
   };
   int seen = 0;
 
-  while ((param = getopt(argc, argv, "46acdDFhnM:p:P:sStvx")) != -1)
+  while ((param = getopt(argc, argv, "46acdDFhn" OPTSTR_METRICS "p:P:sStvx")) != -1)
     switch(param) {
       case '4':
         seen |= OPT_IPV4;

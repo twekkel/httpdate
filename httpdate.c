@@ -684,13 +684,20 @@ static void handle_signal(int sig) {
   raise(sig);
 }
 
-// Flag the NTP child's exit and main loop logs it
+// Flag the NTP child's exit; the main loop logs it. React only when the
+// waitpid loop actually reaped the NTP child: SIGCHLD also fires when a
+// child is stopped or continued, and waitpid() then reaps nothing --
+// clearing ntp_pid unconditionally would log a false death and orphan the
+// child (stop_ntp_server snapshots ntp_pid and would skip the kill)
 static void handle_sigchld(int sig) {
   (void)sig;
   int saved_errno = errno;
-  while (waitpid(-1, NULL, WNOHANG) > 0);
-  ntp_pid = -1;
-  ntp_died = 1;
+  pid_t pid;
+  while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+    if (pid == (pid_t)ntp_pid) {
+      ntp_pid = -1;
+      ntp_died = 1;
+    }
   errno = saved_errno;
 }
 #endif
@@ -743,6 +750,7 @@ static int start_ntp_server(void) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGHUP, &sa, NULL);
   sa.sa_handler = handle_sigchld;
+  sa.sa_flags = SA_NOCLDSTOP;   // no SIGCHLD when the child stops/continues
   sigaction(SIGCHLD, &sa, NULL);
 
   return 0;

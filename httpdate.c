@@ -49,7 +49,7 @@
 #define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  " [-M dir]"
 #else
-#define OPTSTR_METRICS ""
+#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  ""
 #endif
 
@@ -110,14 +110,20 @@ static long long offset_sec(const char *remotetime, time_t local_sec) {
 }
 
 static int set_clock(double timedelta) {
-  struct timespec now;
+  struct timespec now, d;
   char   buffer[32] = {0};
 
-  clock_gettime(CLOCK_REALTIME, &now);
-  timedelta += ((double)now.tv_sec + (double)now.tv_nsec * 1e-9);
+  // Integer arithmetic: a double fold can round tv_nsec to 1e9 (EINVAL)
+  d.tv_sec  = (time_t)timedelta;
+  d.tv_nsec = (long)((timedelta - (double)d.tv_sec) * 1e9);
+  if (d.tv_nsec < 0) { d.tv_nsec += NS_SEC; d.tv_sec--; }
+  if (d.tv_nsec >= NS_SEC) { d.tv_nsec -= NS_SEC; d.tv_sec++; }
 
-  now.tv_sec  = (time_t)timedelta;
-  now.tv_nsec = (long)((timedelta - (double)now.tv_sec) * 1e9);
+  clock_gettime(CLOCK_REALTIME, &now);
+  now.tv_sec  += d.tv_sec;
+  now.tv_nsec += d.tv_nsec;
+  if (now.tv_nsec >= NS_SEC) { now.tv_nsec -= NS_SEC; now.tv_sec++; }
+  if (now.tv_nsec < 0)          { now.tv_nsec += NS_SEC; now.tv_sec--; }
 
   int ret = clock_settime(CLOCK_REALTIME, &now);
 
@@ -282,8 +288,14 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     // Local second in which the request reaches the server
     time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + rtt_ns / 2) / NS_SEC;
 
-    while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL) == EINTR)
+    // clock_nanosleep returns the error number, not -1/errno
+    int sleep_rc;
+    while ((sleep_rc = clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL)) == EINTR)
       ;
+    if (sleep_rc != 0) {
+      print_log(1, "%s clock_nanosleep: %s", url, strerror(sleep_rc));
+      goto cleanup;
+    }
 
     remotetime[0] = '\0';
     res = curl_easy_perform(curl);
@@ -312,7 +324,9 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     polls++;
     total_rtt += last_rtt;
 
-    nap >>= 1;
+    // Right-shifting a negative long long is implementation-defined
+    long long half = llabs(nap) >> 1;
+    nap = nap < 0 ? -half : half;
     if (polls > 1) {
       if (sec_offset != prev_offset) nap = -nap;
     } else {
@@ -443,27 +457,40 @@ static void show_help(void) {
 #ifdef WITH_NTP
 // Stop the NTP server child, so it does not outlive this process
 static void stop_ntp_server(void) {
-  if (ntp_pid > 0) {
-    kill((pid_t)ntp_pid, SIGTERM);
+  // Snapshot: ntp_pid may change before the kill -- kill(-1) hits everything
+  pid_t pid = (pid_t)ntp_pid;
+  if (pid > 0) {
+    kill(pid, SIGTERM);
     // Wait until the child is gone, so UDP port 123 is free again
-    while (waitpid((pid_t)ntp_pid, NULL, 0) < 0 && errno == EINTR);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR);
     ntp_pid = -1;
   }
 }
 
-// On SIGTERM, stop NTP server
+// Stop the NTP child, then re-raise
 static void handle_signal(int sig) {
+  int saved_errno = errno;
+  sigset_t chld;
+  sigemptyset(&chld);
+  sigaddset(&chld, SIGCHLD);
+  sigprocmask(SIG_BLOCK, &chld, NULL);
   stop_ntp_server();
+  errno = saved_errno;
   signal(sig, SIG_DFL);
   raise(sig);
 }
 
-// Flag the NTP child's exit and main loop logs it
+// Clear ntp_pid only when waitpid actually reaped the NTP child
 static void handle_sigchld(int sig) {
   (void)sig;
-  while (waitpid(-1, NULL, WNOHANG) > 0);
-  ntp_pid = -1;
-  ntp_died = 1;
+  int saved_errno = errno;
+  pid_t pid;
+  while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+    if (pid == (pid_t)ntp_pid) {
+      ntp_pid = -1;
+      ntp_died = 1;
+    }
+  errno = saved_errno;
 }
 #endif
 
@@ -515,6 +542,7 @@ static int start_ntp_server(void) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGHUP, &sa, NULL);
   sa.sa_handler = handle_sigchld;
+  sa.sa_flags = SA_NOCLDSTOP;
   sigaction(SIGCHLD, &sa, NULL);
 
   return 0;
@@ -646,7 +674,7 @@ static void write_httpdate_metrics(double offset, long long resolution,
     strcpy(rtt_s, "NaN");
   }
   write_metrics_file(metrics_dir, "httpdate.prom",
-    "# HELP httpdate_offset_seconds Last measured clock offset (positive: local clock ahead; NaN if the last poll failed).\n"
+    "# HELP httpdate_offset_seconds Last measured clock offset (positive: local clock behind; NaN if the last poll failed).\n"
     "# TYPE httpdate_offset_seconds gauge\n"
     "httpdate_offset_seconds %s\n"
     "# HELP httpdate_resolution_seconds Uncertainty of the last measurement (NaN if the last poll failed).\n"
@@ -907,7 +935,10 @@ int main(int argc, char *argv[]) {
   int precision = parse_args(argc, argv);
 
   start_run_mode();
-  curl_global_init(CURL_GLOBAL_DEFAULT);
+  if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    print_log(1, "curl_global_init failed");
+    exit(1);
+  }
 
 #ifdef WITH_NTP
   if (ntp_server && start_ntp_server() < 0) {
@@ -945,6 +976,8 @@ int main(int argc, char *argv[]) {
     }
     if (next >= 0)
       interval = next;
+    else
+      interval = DEFAULT_MIN_SLEEP;
 
     if (daemon_mode)
       sleep(1 << interval);

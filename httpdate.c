@@ -246,10 +246,7 @@ static int set_clock(double timedelta) {
   struct timespec now, d;
   char   buffer[32] = {0};
 
-  // Split the delta into whole seconds and nanoseconds and add it in
-  // integer arithmetic: folding it into the epoch as a double loses
-  // sub-microsecond precision and can round tv_nsec to exactly 1e9,
-  // which clock_settime rejects with EINVAL
+  // Integer arithmetic: a double fold can round tv_nsec to 1e9 (EINVAL)
   d.tv_sec  = (time_t)timedelta;
   d.tv_nsec = (long)((timedelta - (double)d.tv_sec) * 1e9);
   if (d.tv_nsec < 0) { d.tv_nsec += NS_SEC; d.tv_sec--; }
@@ -446,7 +443,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     // Local second in which the request reaches the server
     time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + min_ns / 2) / NS_SEC;
 
-    // clock_nanosleep returns the error number directly, not -1/errno
+    // clock_nanosleep returns the error number, not -1/errno
     int sleep_rc;
     while ((sleep_rc = clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &wake, NULL)) == EINTR)
       ;
@@ -491,10 +488,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
     polls++;
 
-    // Halve the step, keeping the direction: right-shifting a negative long
-    // long is implementation-defined, so halve the magnitude and reapply
-    // the sign explicitly -- dropping it would bounce the walk away from the
-    // boundary after the first flip
+    // Right-shifting a negative long long is implementation-defined
     long long half = llabs(nap) >> 1;
     nap = nap < 0 ? -half : half;
     if (polls > 1) {
@@ -659,8 +653,7 @@ static void show_help(void) {
 #ifdef WITH_NTP
 // Stop the NTP server child, so it does not outlive this process
 static void stop_ntp_server(void) {
-  // Snapshot once: handle_sigchld may set ntp_pid = -1 between the check and
-  // the kill, which would turn this into kill(-1, SIGTERM) -- every process
+  // Snapshot: ntp_pid may change before the kill -- kill(-1) hits everything
   pid_t pid = (pid_t)ntp_pid;
   if (pid > 0) {
     kill(pid, SIGTERM);
@@ -670,13 +663,12 @@ static void stop_ntp_server(void) {
   }
 }
 
-// On SIGINT/SIGTERM/SIGHUP, stop the NTP server child, then re-raise with the
-// default action so the process dies with the right exit status
+// Stop the NTP child, then re-raise
 static void handle_signal(int sig) {
   int saved_errno = errno;
   sigset_t chld;
   sigemptyset(&chld);
-  sigaddset(&chld, SIGCHLD);   // keep handle_sigchld from clearing ntp_pid mid-stop
+  sigaddset(&chld, SIGCHLD);
   sigprocmask(SIG_BLOCK, &chld, NULL);
   stop_ntp_server();
   errno = saved_errno;
@@ -684,11 +676,7 @@ static void handle_signal(int sig) {
   raise(sig);
 }
 
-// Flag the NTP child's exit; the main loop logs it. React only when the
-// waitpid loop actually reaped the NTP child: SIGCHLD also fires when a
-// child is stopped or continued, and waitpid() then reaps nothing --
-// clearing ntp_pid unconditionally would log a false death and orphan the
-// child (stop_ntp_server snapshots ntp_pid and would skip the kill)
+// Clear ntp_pid only when waitpid actually reaped the NTP child
 static void handle_sigchld(int sig) {
   (void)sig;
   int saved_errno = errno;
@@ -750,7 +738,7 @@ static int start_ntp_server(void) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGHUP, &sa, NULL);
   sa.sa_handler = handle_sigchld;
-  sa.sa_flags = SA_NOCLDSTOP;   // no SIGCHLD when the child stops/continues
+  sa.sa_flags = SA_NOCLDSTOP;
   sigaction(SIGCHLD, &sa, NULL);
 
   return 0;
@@ -1247,8 +1235,6 @@ int main(int argc, char *argv[]) {
     if (next >= 0)
       interval = next;
     else
-      // Failed round (network/DNS down): retry at the minimum interval
-      // instead of waiting out the current backoff, up to ~4.5 h
       interval = DEFAULT_MIN_SLEEP;
 
     if (daemon_mode)

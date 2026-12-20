@@ -52,7 +52,11 @@ void write_metrics_file(const char *dir, const char *name, const char *format, .
     print_log(1, "Metrics path too long: %s/%s", dir, name);
     return;
   }
-  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+  n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+  if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+    print_log(1, "Metrics path too long: %s", path);
+    return;
+  }
 
   va_list args;
   char buf[METRICSBUFFERSIZE];

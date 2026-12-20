@@ -10,6 +10,8 @@
 # Usage: noise_server.py <mode> <port>
 import http.server, time, random, email.utils, sys
 
+random.seed(20241220)   # fixed seed: identical delay sequences every run
+
 MODE, PORT = sys.argv[1], int(sys.argv[2])
 N = [0]
 

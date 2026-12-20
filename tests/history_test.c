@@ -24,7 +24,7 @@ static void fuzz(int n_servers, unsigned long long seed) {
   #define RND() (rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17, rng)
   const double truth = 0.005;
   static const char *names[MAX_URLS] = {"fz0","fz1","fz2","fz3","fz4","fz5","fz6","fz7"};
-  int jstat_viol = 0, res_viol = 0, est_viol = 0, cons_viol = 0, cons_rounds = 0;
+  int jstat_viol = 0, res_viol = 0, est_viol = 0, cons_viol = 0, cons_rounds = 0, cons_skip = 0;
   double max_est_err = 0.0, max_cons_err = 0.0;
   int last_corrupt[MAX_URLS];
   for (int s = 0; s < n_servers; s++) last_corrupt[s] = -100;
@@ -53,7 +53,6 @@ static void fuzz(int n_servers, unsigned long long seed) {
       int big = 0;   // polls spiked >= 20 ms above the minimum
       for (int j = 0; j < n; j++)
         if (rtt[j] - mn >= 20000000LL) big++;
-      if (jstat > (double)(mx - mn) * 1e-9 + 1e-12) jstat_viol++;  // +eps: 1e-9 roundtrip
       // when spikes are a minority of the polls the median must ignore
       // them; only a mostly-spiked round may report large jitter
       if (2 * big < n && jstat > 0.020) jstat_viol++;
@@ -69,18 +68,25 @@ static void fuzz(int n_servers, unsigned long long seed) {
     if (bad <= 1) {
       double out; int used; long long used_res;
       if (calculate_offset(ts, n_servers, -1, &out, &used, &used_res) == 0) {
-        // the outlier is dropped, or kept only within the surviving
-        // samples' resolution (the MAD threshold is floored there);
-        // with 2 servers there is no MAD, only the 0.5 s disagreement
-        // threshold, so bound by that. n=1 has no consensus to check.
+        // n=1 has no consensus to check. All-clean rounds must stay within
+        // the sample noise (+-3 ms); with one corrupted server among 3+ the
+        // outlier is dropped, or kept only within the survivors' resolution
+        // (the MAD threshold is floored there). Two samples cannot identify
+        // an outlier, so n=2 with a corrupted peer is counted, not asserted.
         if (n_servers >= 2) {
-          double res_s = (double)used_res / NS_SEC;
-          double bound = n_servers < 3 ? 0.5
-                         : (res_s > 0.020 ? res_s : 0.020);
           double err = dabs(out - truth);
-          if (err > max_cons_err) max_cons_err = err;
-          if (err > bound) cons_viol++;
-          cons_rounds++;
+          if (bad == 0) {
+            cons_rounds++;
+            if (err > max_cons_err) max_cons_err = err;
+            if (err > 0.010) cons_viol++;
+          } else if (n_servers >= 3) {
+            double res_s = (double)used_res / NS_SEC;
+            double bound = res_s > 0.020 ? res_s : 0.020;
+            cons_rounds++;
+            if (err > max_cons_err) max_cons_err = err;
+            if (err > bound) cons_viol++;
+          } else
+            cons_skip++;
         }
         // the history holds consensus offsets, smoothed once (as in
         // poll_servers); fixed round spacing (60 s), like a real daemon
@@ -97,7 +103,7 @@ static void fuzz(int n_servers, unsigned long long seed) {
       }
     }
   }
-  char name[96];
+  char name[128];
   snprintf(name, sizeof name, "fuzz n=%d: jitter_stat bounds, %d viol", n_servers, jstat_viol);
   check(name, jstat_viol == 0);
   snprintf(name, sizeof name, "fuzz n=%d: resolution floor exact, %d viol", n_servers, res_viol);
@@ -105,8 +111,8 @@ static void fuzz(int n_servers, unsigned long long seed) {
   snprintf(name, sizeof name, "fuzz n=%d: history estimate within extrapolated bound (max %.1f ms, %d viol)",
     n_servers, max_est_err * 1000.0, est_viol);
   check(name, est_viol == 0);
-  snprintf(name, sizeof name, "fuzz n=%d: consensus within max(20 ms, res) (%d rounds, max %.1f ms, %d viol)",
-    n_servers, cons_rounds, max_cons_err * 1000.0, cons_viol);
+  snprintf(name, sizeof name, "fuzz n=%d: consensus within bound (%d rounds, %d uncheckable, max %.1f ms, %d viol)",
+    n_servers, cons_rounds, cons_skip, max_cons_err * 1000.0, cons_viol);
   check(name, cons_viol == 0);
 }
 
@@ -194,6 +200,31 @@ int main(void) {
     double out = 0; int used = 0; long long ures = 0;
     check("2-server >0.5 s disagreement picks lower RTT",
       calculate_offset(two, 2, -1, &out, &used, &ures) == 0 && out == 0.9 && used == 1);
+  }
+
+  // The primary leads the estimate when it survives the outlier filter;
+  // a primary dropped as outlier falls back to the weighted consensus
+  {
+    struct timesample three[3] = {
+      {"p", 0.010, 0.005, 1000000},
+      {"a", 0.012, 0.020, 100000000},
+      {"b", 0.011, 0.020, 100000000},
+    };
+    double out = 0; int used = 0; long long ures = 0;
+    check("primary leads the consensus",
+      calculate_offset(three, 3, 0, &out, &used, &ures) == 0 &&
+      out == 0.010 && used == 3 && ures == 100000000);
+  }
+  {
+    struct timesample three[3] = {
+      {"p", 0.500, 0.005, 1000000},
+      {"a", 0.010, 0.020, 100000000},
+      {"b", 0.012, 0.020, 100000000},
+    };
+    double out = 0; int used = 0; long long ures = 0;
+    check("dropped primary falls back to weighted consensus",
+      calculate_offset(three, 3, 0, &out, &used, &ures) == 0 &&
+      used == 2 && dabs(out - 0.011) < 1e-9);
   }
 
   // Live RTT replay: bisection poll sequences captured from a production

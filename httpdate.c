@@ -44,12 +44,14 @@
 #define NS_SEC                  1000000000L
 #define VERSION                 "1.2.0"
 
-// Prometheus metrics (-M) are a build-time feature, like the NTP server
+// Prometheus metrics (-M) are a build-time feature, like the NTP server.
+// -M stays in the optstring either way, like -S: parse_args then rejects it
+// with a clear error when support is not compiled in
 #ifdef WITH_METRICS
 #define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  " [-M dir]"
 #else
-#define OPTSTR_METRICS ""
+#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  ""
 #endif
 

@@ -10,12 +10,13 @@ PIDS=""
 PASS=0; FAIL=0; SKIP=0
 
 # One fixed port per server role (see noise_server.py): two good, jitter,
-# spike, badclock (+5 s), hang, alt (alternating delay), baddate, nodate,
-# huge (+2000 s, past the sanity limit)
+# spike, boundary, badclock (+5 s), hang, alt (alternating delay), baddate,
+# nodate, huge (+2000 s, past the sanity limit)
 G0=http://127.0.0.1:8941; G1=http://127.0.0.1:8942; JU=http://127.0.0.1:8943
 SP=http://127.0.0.1:8944; BC=http://127.0.0.1:8945; HG=http://127.0.0.1:8946
 AL=http://127.0.0.1:8947; BD=http://127.0.0.1:8948; ND=http://127.0.0.1:8949
 HU=http://127.0.0.1:8950; SP1=http://127.0.0.1:8951
+BND=http://127.0.0.1:8953
 
 cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; rm -f /tmp/h2key.pem /tmp/h2cert.pem; }
 trap cleanup EXIT
@@ -107,6 +108,7 @@ err_case "-v prints version" "httpdate version" 0 -v
 start good 8941; start good 8942; start jitter 8943; start spike 8944
 start badclock 8945; start hang 8946; start alt 8947; start baddate 8948
 start nodate 8949; start huge 8950; start spike1 8951
+start boundary 8953
 # HTTP/2 test server: HTTPS + ALPN h2 with a self-signed cert (httpdate -c).
 # No C changes: libcurl negotiates h2 and decodes HPACK transparently.
 H2P=8952
@@ -114,7 +116,7 @@ if openssl req -x509 -newkey rsa:2048 -keyout /tmp/h2key.pem -out /tmp/h2cert.pe
      -days 1 -nodes -subj /CN=localhost 2>/dev/null; then
   python3 tests/h2_server.py $H2P /tmp/h2cert.pem /tmp/h2key.pem & PIDS="$PIDS $!"
 fi
-for p in 8941 8942 8943 8944 8945 8946 8947 8948 8949 8950 8951 $H2P; do
+for p in 8941 8942 8943 8944 8945 8946 8947 8948 8949 8950 8951 8953 $H2P; do
   wait_port $p || bad "server on port $p did not start"
 done
 
@@ -129,6 +131,7 @@ run_case "jittery primary, consensus still fine" 125 - 0 90 $JU $G0
 run_case "jitter/spike peers handled"              125 - 0 90 $G0 $SP $JU
 # the extra -d is required: the retry message prints only at verbose > 1
 run_case "spiked poll retried, full -p 9 kept"     125 "retrying" 0 90 -d -p 9 $SP1
+run_case "boundary spike retried before tick acceptance" 125 "retrying" 0 90 -d -p 3 $BND
 run_case "IPv4 forced (-4)"                       125 - 0 90 -4 $G0
 fail_case "IPv6-only resolution fails against IPv4 server" \
   "No suitable servers available" 1 -6 $G0

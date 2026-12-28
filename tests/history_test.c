@@ -227,6 +227,38 @@ int main(void) {
       used == 2 && dabs(out - 0.011) < 1e-9);
   }
 
+  // Two bad peers can tie the good cluster. The primary breaks the tie;
+  // without a primary, the lowest-RTT member of the tied cluster wins.
+  {
+    struct timesample four[4] = {
+      {"good", 0.0, 0.013, 125000000},
+      {"primary", -0.005859375, 0.013, 3906250},
+      {"bad-a", 0.250, 0.082, 125000000},
+      {"bad-b", 0.250, 0.085, 125000000},
+    };
+    double out = 0; int used = 0; long long ures = 0;
+    check("primary breaks an even consensus split",
+      calculate_offset(four, 4, 1, &out, &used, &ures) == 0 &&
+      used == 2 && out == four[1].offset && ures == 125000000);
+    out = 0; used = 0; ures = 0;
+    check("lowest RTT breaks an even split without a primary",
+      calculate_offset(four, 4, -1, &out, &used, &ures) == 0 &&
+      used == 2 && dabs(out) < 0.01 && ures == 125000000);
+  }
+
+  // A primary-less 2-vs-1 split is ambiguous when the lowest-RTT sample
+  // was filtered out; do not guess which cluster is correct.
+  {
+    struct timesample ambiguous[3] = {
+      {"good", 0.0, 0.013, 125000000},
+      {"bad-a", 0.250, 0.082, 125000000},
+      {"bad-b", 0.250, 0.085, 125000000},
+    };
+    double out = 0; int used = 0; long long ures = 0;
+    check("ambiguous primary-less split fails closed",
+      calculate_offset(ambiguous, 3, -1, &out, &used, &ures) < 0);
+  }
+
   // Live RTT replay: bisection poll sequences captured from a production
   // run -- one clean round per server, then spike rounds.
   static const struct { int n; long long rtt[MAX_POLLS]; } live[] = {

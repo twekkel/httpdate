@@ -85,7 +85,7 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // warm-up RTT plus one per poll, so this is the exact sample count
 #define MAX_PRECISION 9
 #define MAX_POLLS (1 + MAX_PRECISION)
-// Retries per poll when the RTT spikes above the current bisection step
+// Retries per poll when the RTT spikes above the next bisection step
 #define POLL_RETRIES 1
 // Samples farther than this many MADs from the median are outliers
 #define MAD_THRESHOLD 3.0
@@ -461,15 +461,26 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
     // rtt_ns contains round trip time in nanoseconds
     rtt_ns = get_rtt(curl);
+    long long half = llabs(nap) >> 1;
+    bool spiked = rtt_ns - min_ns > half;
     // A spiked poll arrives late enough to cross the second boundary, so its
-    // tick is unreliable and it would stop the walk below; retry the same
-    // "when" (next second) instead of counting the sample
-    if (rtt_ns - min_ns > llabs(nap) && retries > 0) {
+    // tick is unreliable. Retry the same "when"; if the retry also spikes,
+    // keep the current direction instead of accepting a flipped tick.
+    if (spiked && retries > 0) {
       retries--;
       if (verbose > 1)
-        print_log(0, "%s poll spiked %lld ms, retrying", url, rtt_ns / 1000000L);
+        print_log(0, "%s poll spiked %lld ms, retrying", url,
+          rtt_ns / 1000000L);
       goto retry;
     }
+    if (spiked && polls == 0) {
+      print_log(1, "%s poll spiked %lld ms, no reliable first sample", url,
+        rtt_ns / 1000000L);
+      goto cleanup;
+    }
+    if (spiked && verbose > 1)
+      print_log(0, "%s poll spiked %lld ms, ignoring tick", url,
+        rtt_ns / 1000000L);
     rtts[rn++] = rtt_ns;
     if (rtt_ns < min_ns) min_ns = rtt_ns;
     if (rtt_ns > max_ns) max_ns = rtt_ns;
@@ -489,14 +500,13 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     polls++;
 
     // Right-shifting a negative long long is implementation-defined
-    long long half = llabs(nap) >> 1;
     nap = nap < 0 ? -half : half;
     if (polls > 1) {
-      if (sec_offset != prev_offset) nap = -nap;
+      if (!spiked && sec_offset != prev_offset) nap = -nap;
     } else {
       first_offset = sec_offset;
     }
-    prev_offset = sec_offset;
+    if (!spiked) prev_offset = sec_offset;
 
     if (verbose > 1)
       print_log(0, "%-25s %s (%lld ms) => %lld", url, remotetime,
@@ -584,6 +594,34 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   double res_floor = tmp[valid_samples / 2] / NS_SEC;
   if (threshold < res_floor) threshold = res_floor;
 
+  double center = median_offset;
+  // An even split can put both the upper median and MAD in the wrong
+  // cluster. Prefer the primary's tied cluster; otherwise use the lowest-RTT
+  // member of a tied cluster.
+  if (valid_samples >= 4 && valid_samples % 2 == 0) {
+    int support[MAX_URLS] = {0};
+    int max_support = 0;
+    for (int i = 0; i < valid_samples; i++) {
+      for (int j = 0; j < valid_samples; j++)
+        if (dabs(samples[i].offset - samples[j].offset) <= res_floor)
+          support[i]++;
+      if (support[i] > max_support) max_support = support[i];
+    }
+    if (max_support * 2 == valid_samples) {
+      int best = -1;
+      if (primary >= 0 && primary < valid_samples &&
+          support[primary] == max_support)
+        best = primary;
+      else
+        for (int i = 0; i < valid_samples; i++)
+          if (support[i] == max_support &&
+              (best < 0 || samples[i].rtt < samples[best].rtt))
+            best = i;
+      center = samples[best].offset;
+      threshold = res_floor;
+    }
+  }
+
   double weighted_sum = 0.0;
   double total_weight = 0.0;
   int used = 0;
@@ -591,10 +629,10 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
   bool primary_used = false;
 
   for (int j = 0; j < valid_samples; j++) {
-    if (dabs(samples[j].offset - median_offset) > threshold) {
+    if (dabs(samples[j].offset - center) > threshold) {
       if (verbose)
-        print_log(0, "%-25s | Dropping outlier: %lld ms from median",
-          samples[j].url, to_ms(samples[j].offset - median_offset));
+        print_log(0, "%-25s | Dropping outlier: %lld ms from consensus",
+          samples[j].url, to_ms(samples[j].offset - center));
       continue;
     }
 
@@ -606,6 +644,16 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
     total_weight += weight;
     used++;
     if (samples[j].resolution > max_used_res) max_used_res = samples[j].resolution;
+  }
+
+  // Without a primary, do not let higher-RTT samples outvote a filtered
+  // lowest-RTT path. Fail closed and retry rather than guess the cluster.
+  if (primary < 0 && valid_samples >= 3) {
+    int lowest = 0;
+    for (int j = 1; j < valid_samples; j++)
+      if (samples[j].rtt < samples[lowest].rtt) lowest = j;
+    if (dabs(samples[lowest].offset - center) > threshold)
+      return -1;
   }
 
   if (total_weight <= 0)

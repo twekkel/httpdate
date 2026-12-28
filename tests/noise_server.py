@@ -3,6 +3,7 @@
 # stamped at request receipt, plus a mode-dependent delay or clock skew:
 #   good     no delay              jitter   random 0-50 ms
 #   spike    35% get 200-250 ms   spike1   exactly one 250 ms, on request 9
+#   boundary 223 ms on request 4, with Date stamped after the delay
 #   alt      alternating 20/240 ms
 #   badclock Date +5 s             huge     Date +2000 s (past the sanity limit)
 #   baddate  unparseable Date      nodate   no Date header
@@ -21,7 +22,12 @@ class H(http.server.BaseHTTPRequestHandler):
             time.sleep(30)
             return
         t = time.time() + {"badclock": 5.0, "huge": 2000.0}.get(MODE, 0.0)
-        if MODE == "alt":
+        if MODE == "boundary":
+            N[0] += 1
+            if N[0] == 4:
+                time.sleep(0.223)
+                t = time.time()
+        elif MODE == "alt":
             N[0] += 1
             time.sleep(0.24 if N[0] % 2 == 0 else 0.02)
         elif MODE == "spike" and random.random() < 0.35:

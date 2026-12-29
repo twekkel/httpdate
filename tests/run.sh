@@ -131,7 +131,7 @@ run_case "jittery primary, consensus still fine" 125 - 0 90 $JU $G0
 run_case "jitter/spike peers handled"              125 - 0 90 $G0 $SP $JU
 # the extra -d is required: the retry message prints only at verbose > 1
 run_case "spiked poll retried, full -p 9 kept"     125 "retrying" 0 90 -d -p 9 $SP1
-run_case "boundary spike retried before tick acceptance" 125 "retrying" 0 90 -d -p 3 $BND
+run_case "boundary double spike keeps direction" 125 "retrying" 0 90 -d -p 3 $BND
 run_case "IPv4 forced (-4)"                       125 - 0 90 -4 $G0
 fail_case "IPv6-only resolution fails against IPv4 server" \
   "No suitable servers available" 1 -6 $G0

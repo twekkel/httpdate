@@ -213,7 +213,7 @@ int main(void) {
     double out = 0; int used = 0; long long ures = 0;
     check("primary leads the consensus",
       calculate_offset(three, 3, 0, &out, &used, &ures) == 0 &&
-      out == 0.010 && used == 3 && ures == 100000000);
+      out == 0.010 && used == 3 && ures == 1000000);
   }
   {
     struct timesample three[3] = {

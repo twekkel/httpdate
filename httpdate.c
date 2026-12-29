@@ -106,16 +106,6 @@ static int server_jitter_n[MAX_URLS];
 static double drift_slope = 0.0;
 static bool drift_slope_valid = false;
 
-// Append v to a HISTORY_LEN ring, dropping the oldest entry when full
-static void ring_push(void *ring, size_t elem, int *n, const void *v) {
-  char *r = ring;
-  if (*n == HISTORY_LEN)
-    memmove(r, r + elem, (HISTORY_LEN - 1) * elem);
-  else
-    (*n)++;
-  memcpy(r + (*n - 1) * elem, v, elem);
-}
-
 // A clock step invalidates all stored offsets: they were measured against
 // the old clock. Slews are gradual: shift the stored samples by what was
 // applied instead (done in update_clock).
@@ -150,7 +140,12 @@ static struct estimate history_push(double offset, double t) {
   // training the regression on the old clock for HISTORY_LEN rounds.
   if (hist_n > 0 && dabs(offset - hist[hist_n - 1].offset) > HISTORY_JUMP)
     history_clear_all();
-  ring_push(hist, sizeof *hist, &hist_n, &(struct sample){ t, offset });
+  // Append to the ring, dropping the oldest sample when full
+  if (hist_n == HISTORY_LEN)
+    memmove(hist, hist + 1, (HISTORY_LEN - 1) * sizeof *hist);
+  else
+    hist_n++;
+  hist[hist_n - 1] = (struct sample){ t, offset };
   struct sample *h = hist;
 
   int n = hist_n;
@@ -186,9 +181,15 @@ static struct estimate history_push(double offset, double t) {
   return (struct estimate){ inter[n / 2] + slope * t, slope };
 }
 
-// Record one round's jitter into the server's ring
+// Record one round's jitter into the server's ring, dropping the oldest
+// entry when full
 static void jitter_note(int i, double j) {
-  ring_push(server_jitter[i], sizeof **server_jitter, &server_jitter_n[i], &j);
+  double *r = server_jitter[i];
+  if (server_jitter_n[i] == HISTORY_LEN)
+    memmove(r, r + 1, (HISTORY_LEN - 1) * sizeof *r);
+  else
+    server_jitter_n[i]++;
+  r[server_jitter_n[i] - 1] = j;
 }
 
 // Median jitter over a server's recent rounds; -1 if no measurements yet
@@ -308,10 +309,7 @@ static double clampd(double v, double lo, double hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Apply a frequency correction for drift, weighted by confidence; *applied
-// gets the actual kernel freq change in 65536ths-of-ppm units (after the
-// clamps), so the caller can rebase the history
-static int adjust_freq(double drift, double confidence, long *applied) {
+static int adjust_freq(double drift, double confidence) {
   struct timex tmx = {0};
 
   if (adjtimex(&tmx) < 0) {
@@ -327,7 +325,6 @@ static int adjust_freq(double drift, double confidence, long *applied) {
 
   double max_delta = (double)MAX_PPM * 65536.0;
   long delta = (long)clampd(target, -max_delta, max_delta);
-  long before = tmx.freq;
   tmx.freq = (long)clampd((double)(tmx.freq + delta), -MAX_DRIFT, MAX_DRIFT);
   tmx.modes = MOD_FREQUENCY;
 
@@ -336,7 +333,6 @@ static int adjust_freq(double drift, double confidence, long *applied) {
     return -1;
   }
 
-  if (applied) *applied = tmx.freq - before;
   print_log(0, "Set frequency %li", tmx.freq);
   return 0;
 }
@@ -545,10 +541,10 @@ cleanup:
   return ret;
 }
 
-// *used_res gets the coarsest resolution among the samples that survived
-// the outlier filter, so the reported uncertainty describes the consensus,
-// not a dropped sample. If the primary (index primary, -1 for none) survives,
-// its offset leads the estimate.
+// If the primary (index primary, -1 for none) survives the outlier filter,
+// its offset leads the estimate and *used_res is its resolution; otherwise
+// the weighted consensus leads and *used_res is the coarsest resolution
+// among the survivors, so the uncertainty never describes a dropped sample.
 static int calculate_offset(struct timesample samples[], int valid_samples,
   int primary, double *out, int *used_samples, long long *used_res) {
   // Two servers that disagree: trust the one with the lowest RTT
@@ -614,9 +610,9 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
     return -1;
 
   *used_samples = used;
-  *used_res = max_used_res;
   // The primary is bisected finest; the coarser peers cannot resolve a small
   // offset, so they only reject false tickers and the primary leads
+  *used_res = primary_used ? samples[primary].resolution : max_used_res;
   *out = primary_used ? samples[primary].offset : weighted_sum / total_weight;
   return 0;
 }
@@ -870,18 +866,8 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
       print_log(0, "Drift %.2f PPM, %.2f s/day", drift * 1e6, drift * 86400);
 
       // Adjust the clock frequency, weighted by elapsed time
-      long freq_delta = 0;
-      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU), &freq_delta) < 0)
+      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU)) < 0)
         print_log(1, "Frequency change failed");
-      else {
-        // The new rate changes future offsets: rebase the stored samples as
-        // if it had always been active, so the regression is not trained on
-        // the old clock rate for HISTORY_LEN rounds
-        double t_now = now_s();
-        double frac = (double)freq_delta / DRIFT_TO_FREQ;
-        for (int j = 0; j < hist_n; j++)
-          hist[j].offset -= frac * (hist[j].t - t_now);
-      }
     }
     starttime = time(NULL);
   }
@@ -1126,7 +1112,6 @@ static int poll_servers(int argc, char *argv[], int precision,
       first = i;
   }
 
-  long long primary_res = 0;
   int primary_sample = -1;
   for (int i = 0; i < n_urls; i++) {
     // While the history is being built there is no smoothing to catch a false
@@ -1151,10 +1136,8 @@ static int poll_servers(int argc, char *argv[], int precision,
       print_log(0, "%-25s | Offset: %lld ms | RTT: %lld ms | Jitter: %lld ms | Resolution: %lld ms",
         urls[i], to_ms(ts.offset), to_ms(ts.rtt), to_ms(jitter),
         to_ms((double)ts.resolution / NS_SEC));
-    if (i == first) {
-      primary_res = ts.resolution;
+    if (i == first)
       primary_sample = valid_samples;
-    }
     ts.url = urls[i];
     samples[valid_samples++] = ts;
   }
@@ -1176,9 +1159,7 @@ static int poll_servers(int argc, char *argv[], int precision,
     print_log(1, "No servers passed consensus filters");
     return -1;
   }
-  // The primary's resolution is what the clock is steered to; the consensus
-  // resolution only serves as fallback when the primary poll failed
-  *resolution    = primary_res > 0 ? primary_res : used_res;
+  *resolution    = used_res;
   *valid_servers = used;
 
   // Smooth the consensus offset over its own history, once: the filtered

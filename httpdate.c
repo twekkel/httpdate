@@ -365,7 +365,8 @@ static void setup_curl_handle(CURL *curl, struct curl_slist **list, const char *
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "httpdate/"VERSION);
 
-  if (!cert_mode) {
+  // -t: large time offset makes certificates look invalid
+  if (!cert_mode || !sanity_mode) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
   }
@@ -692,7 +693,7 @@ static void show_help(void) {
 #ifdef WITH_NTP
          "  -S    run a minimal NTP server (daemon mode)\n"
 #endif
-         "  -t    disable time sanity check (limit: %ld s)\n"
+         "  -t    disable time/cert sanity check (limit: %ld s)\n"
          "  -v    show version\n"
          "  -x    adjust time and frequency to correct clock drift (daemon mode)\n",
          DEFAULT_PRECISION, MAX_OFFSET);
@@ -857,8 +858,9 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
       print_log(1, "adjtimex status failed: %s", strerror(errno));
   }
 
-  // Increase interval when avgtime is within measurement uncertainty
+  // In sync: re-arm sanity and cert check, increase interval
   if (dabs(avgtime) <= threshold) {
+    sanity_mode = true;
     if (verbose || !daemon_mode)   // same visibility as the "Offset:" line above
       print_log(0, "Offset %lld ms within resolution %lld ms, no adjustment",
         to_ms(avgtime), to_ms((double)resolution / NS_SEC));

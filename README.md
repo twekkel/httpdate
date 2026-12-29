@@ -146,7 +146,7 @@ For example, a daily time synchronization,
 | `-P proxy` | Use an HTTP proxy, for example `http://proxy:port`, `http://username:password@proxy:port`, or `host:port`. |
 | `-s` | Set the system time immediately. |
 | `-S` | Run a minimal NTP server; requires daemon mode. |
-| `-t` | Disable time sanity check, default limit is 1000 s. Needed when the RTC/CMOS clock is missing or broken and the clock boots at epoch 0. In daemon mode the clock is then also stepped on the first round, without waiting for a confirming round. After a successful step the sanity check is re-armed: the step itself proves the clock was wrong. |
+| `-t` | Disable time sanity check, default limit is 1000 s, and disable SSL certificate verification while the check is disabled, since a wrong clock makes certificates look invalid. Needed when the RTC/CMOS clock is missing or broken and the clock boots at epoch 0; in daemon mode the clock is then also stepped on the first round, without waiting for a confirming round. Both checks are re-armed when the clock is stepped or measured in sync. |
 | `-v` | Display version information. |
 | `-x` | Adjust time and clock frequency to compensate for drift; requires daemon mode. Offsets larger than 1 s step the clock. |
 

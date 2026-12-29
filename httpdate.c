@@ -41,6 +41,7 @@
 #define MAX_OFFSET              1000L
 #define MAX_PPM                 2
 #define MAX_URLS                8
+#define MIN_VALID_TIME          1767225600L     // 2026-01-01, an earlier clock was never set
 #define NS_SEC                  1000000000L
 #define VERSION                 "1.1.0"
 
@@ -60,6 +61,16 @@ enum sync_mode {
   SYNC_MODE_DRIFT
 };
 static enum sync_mode sync_mode = SYNC_MODE_NONE;
+
+// -C, when the clock is not valid at startup: set it without certificate
+// check, then check that time with a verified poll. The time sanity check
+// starts after that poll, so it can still correct a wrong first time.
+enum first_sync {
+  FIRST_SYNC_DONE,
+  FIRST_SYNC_UNVERIFIED,
+  FIRST_SYNC_VERIFY
+};
+static enum first_sync first_sync = FIRST_SYNC_DONE;
 
 static bool background   = false;
 static bool cert_mode    = true;
@@ -88,6 +99,10 @@ static inline bool is_slew_mode(void) {
 
 static inline bool is_drift_mode(void) {
   return sync_mode == SYNC_MODE_DRIFT;
+}
+
+static inline bool is_clock_valid(void) {
+  return time(NULL) >= MIN_VALID_TIME;
 }
 
 static size_t get_remote_time(void *contents, size_t size,
@@ -227,7 +242,7 @@ static void setup_curl_handle(CURL *curl, struct curl_slist **list, const char *
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_USERAGENT, "httpdate/"VERSION);
 
-  if (!cert_mode) {
+  if (!cert_mode || first_sync == FIRST_SYNC_UNVERIFIED) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
   }
@@ -426,14 +441,15 @@ static int calculate_offset(struct timesample samples[], int valid_samples,
 static void show_help(void) {
   printf("httpdate version "VERSION"\n"
 #ifdef WITH_NTP
-         "Usage: httpdate [-46acdDFhnsStvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
+         "Usage: httpdate [-46acCdDFhnsStvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
 #else
-         "Usage: httpdate [-46acdDFhnstvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
+         "Usage: httpdate [-46acCdDFhnstvx] [-p #] [-P proxy]" USAGE_METRICS " <URLs> ...\n\n"
 #endif
          "  -4    force IPv4 resolution\n"
          "  -6    force IPv6 resolution\n"
          "  -a    adjust time gradually\n"
          "  -c    disable SSL certificate check\n"
+         "  -C    disable SSL certificate check until the clock is set\n"
          "  -d    debug/verbose output\n"
          "  -D    run as daemon\n"
          "  -F    run daemon in foreground\n"
@@ -707,11 +723,13 @@ static int parse_args(int argc, char *argv[]) {
     OPT_DRIFT      = 1 << 4,
     OPT_NTP        = 1 << 5,
     OPT_DAEMON     = 1 << 6,
-    OPT_FOREGROUND = 1 << 7
+    OPT_FOREGROUND = 1 << 7,
+    OPT_NO_CERT    = 1 << 8,
+    OPT_FIRST_SYNC = 1 << 9
   };
   int seen = 0;
 
-  while ((param = getopt(argc, argv, "46acdDFhn" OPTSTR_METRICS "p:P:sStvx")) != -1)
+  while ((param = getopt(argc, argv, "46acCdDFhn" OPTSTR_METRICS "p:P:sStvx")) != -1)
     switch(param) {
       case '4':
         seen |= OPT_IPV4;
@@ -726,7 +744,12 @@ static int parse_args(int argc, char *argv[]) {
         sync_mode = SYNC_MODE_ADJUST;
         break;
       case 'c':
+        seen |= OPT_NO_CERT;
         cert_mode = false;
+        break;
+      case 'C':
+        seen |= OPT_FIRST_SYNC;
+        if (!is_clock_valid()) first_sync = FIRST_SYNC_UNVERIFIED;
         break;
       case 'd':
         if (verbose < 3) verbose++;
@@ -798,6 +821,10 @@ static int parse_args(int argc, char *argv[]) {
   }
   if ((seen & (OPT_DAEMON | OPT_FOREGROUND)) == (OPT_DAEMON | OPT_FOREGROUND)) {
     fprintf(stderr, "Error: -D and -F are mutually exclusive\n");
+    exit(1);
+  }
+  if ((seen & (OPT_NO_CERT | OPT_FIRST_SYNC)) == (OPT_NO_CERT | OPT_FIRST_SYNC)) {
+    fprintf(stderr, "Error: -c and -C are mutually exclusive\n");
     exit(1);
   }
   if (__builtin_popcount(seen & (OPT_ADJUST | OPT_SET | OPT_DRIFT | OPT_NTP)) > 1) {
@@ -884,7 +911,7 @@ static int poll_servers(int argc, char *argv[], int precision,
     if (bisect(argv[i], precision, &offset, &rtt, &polls_done) < 0)
       continue;
 
-    if (sanity_mode && dabs(offset) > MAX_OFFSET) {
+    if (sanity_mode && first_sync == FIRST_SYNC_DONE && dabs(offset) > MAX_OFFSET) {
       if (verbose)
         print_log(0, "%-25s | Offset exceeds %ld s, ignored", argv[i], MAX_OFFSET);
       continue;
@@ -949,6 +976,9 @@ int main(int argc, char *argv[]) {
 
   confirm_startup();
 
+  if (first_sync == FIRST_SYNC_UNVERIFIED)
+    print_log(0, "Clock not valid, no certificate check until it is set");
+
   do {
 #ifdef WITH_NTP
     // The NTP child was reaped by the SIGCHLD handler; log it here,
@@ -978,6 +1008,15 @@ int main(int argc, char *argv[]) {
       interval = next;
     else
       interval = DEFAULT_MIN_SLEEP;
+
+    if (first_sync != FIRST_SYNC_DONE && next >= 0 && is_clock_valid()) {
+      if (first_sync == FIRST_SYNC_UNVERIFIED) {
+        // Check the new time at once, now with the certificate check
+        first_sync = FIRST_SYNC_VERIFY;
+        continue;
+      }
+      first_sync = FIRST_SYNC_DONE;
+    }
 
     if (daemon_mode)
       sleep(1 << interval);

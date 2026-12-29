@@ -3,7 +3,7 @@
 httpdate \- Time synchronization via HTTP/HTTPS
 .SH "SYNOPSIS"
 .B httpdate
-[\-46acdDFhnsStvx] [\-p \fIprecision\fR] [\-P \fIproxy\fR] [\-M \fIdirectory\fR] \fIURL\fR ...
+[\-46acCdDFhnsStvx] [\-p \fIprecision\fR] [\-P \fIproxy\fR] [\-M \fIdirectory\fR] \fIURL\fR ...
 .SH "DESCRIPTION"
 Httpdate retrieves the date and time from the Date header of HTTP or HTTPS responses and compares it with the local clock. It uses libcurl, so it works through proxy servers and supports HTTPS.
 .P
@@ -25,6 +25,9 @@ Adjust the clock gradually (slew) with adjtime(3) instead of stepping it. Offset
 .TP
 .B \-c
 Disable SSL/TLS certificate verification.
+.TP
+.B \-C
+Disable SSL/TLS certificate verification until the clock is set, for systems that start with an invalid clock, for example without an RTC. Such a clock makes every certificate look not yet valid. It only has effect when the clock is before 2026 at startup: the first time is then accepted without verification and without the time sanity check (see \fB\-t\fR). In daemon mode the servers are polled again at once with verification, to confirm or correct that time. All later polls are verified. Cannot be combined with \fB\-c\fR.
 .TP
 .B \-d
 Turn debug/verbose output on. Can be given up to three times to increase the details.

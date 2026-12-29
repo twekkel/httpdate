@@ -136,6 +136,7 @@ For example, a daily time synchronization,
 | `-6` | Force IPv6 resolution. |
 | `-a` | Adjust time gradually using the system clock adjustment interface; offsets larger than 1 s step the clock. |
 | `-c` | Disable SSL certificate check |
+| `-C` | Disable SSL certificate check until the clock is set, for systems that start with an invalid clock. |
 | `-d` | Enable verbose/debug output; repeat for more detail. |
 | `-D` | Run as a daemon in the background. |
 | `-F` | Run daemon mode in the foreground, suitable for systemd. |

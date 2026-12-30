@@ -45,11 +45,12 @@
 #define VERSION                 "1.2.0"
 
 // Prometheus metrics (-M) are a build-time feature, like the NTP server
-#ifdef WITH_METRICS
+// -M stays in the getopt string without WITH_METRICS, so it fails with a
+// clear error rather than getopt's generic invalid-option message
 #define OPTSTR_METRICS "M:"
+#ifdef WITH_METRICS
 #define USAGE_METRICS  " [-M dir]"
 #else
-#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  ""
 #endif
 

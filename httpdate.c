@@ -105,8 +105,8 @@ static double drift_slope = 0.0;
 static bool drift_slope_valid = false;
 
 // A clock step invalidates all stored offsets: they were measured against
-// the old clock. Slews are gradual: shift the stored samples by what was
-// applied instead (done in update_clock).
+// the old clock. Slews and frequency changes are gradual: shift the stored
+// samples by what was applied instead (done in update_clock).
 static void history_clear_all(void) {
   hist_n = 0;
   drift_slope_valid = false;
@@ -300,13 +300,14 @@ static double clampd(double v, double lo, double hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-static int adjust_freq(double drift, double confidence) {
+static int adjust_freq(double drift, double confidence, double *applied) {
   struct timex tmx = {0};
 
   if (adjtimex(&tmx) < 0) {
     print_log(1, "adjtimex read failed: %s", strerror(errno));
     return -1;
   }
+  long old_freq = tmx.freq;
 
   double target = DRIFT_TO_FREQ * drift * confidence;
   if (target != target) {  // NaN
@@ -324,6 +325,8 @@ static int adjust_freq(double drift, double confidence) {
     return -1;
   }
 
+  // Report what was actually applied (after clamping), in s/s
+  *applied = (double)(tmx.freq - old_freq) / DRIFT_TO_FREQ;
   print_log(0, "Set frequency %li", tmx.freq);
   return 0;
 }
@@ -855,8 +858,16 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
       print_log(0, "Drift %.3f PPM, %.2f s/day", drift * 1e6, drift * 86400);
 
       // Adjust the clock frequency, weighted by elapsed time
-      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU)) < 0)
+      double applied = 0.0;
+      if (adjust_freq(drift, elapsed / (elapsed + DRIFT_TAU), &applied) < 0)
         print_log(1, "Frequency change failed");
+      else {
+        // Rebase the samples onto the new frequency, so the regression
+        // slope reflects only drift not yet corrected
+        double t = now_s();
+        for (int j = 0; j < hist_n; j++)
+          hist[j].offset += applied * (t - hist[j].t);
+      }
     }
     starttime = time(NULL);
   }

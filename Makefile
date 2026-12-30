@@ -1,7 +1,8 @@
-CC      ?= cc
-CFLAGS  ?= -Wall -std=c11 -pedantic -O2 -flto
-LDFLAGS ?=
-LIBS    ?= $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
+CC       ?= cc
+CPPFLAGS ?=
+CFLAGS   ?= -Wall -std=c11 -pedantic -O2 -flto
+LDFLAGS  ?=
+LIBS     ?= $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
 
 PREFIX ?= /usr/local
 SBINDIR ?= $(PREFIX)/sbin
@@ -16,24 +17,23 @@ WITH_METRICS ?= 1
 DEPFLAGS = -MMD -MP
 
 OBJS = httpdate.o log.o utils.o
-NTPCFLAGS =
 ifeq ($(WITH_NTP),1)
 OBJS += ntpd.o
-NTPCFLAGS = -DWITH_NTP
+# override: these defines must survive a command-line CPPFLAGS=...
+override CPPFLAGS += -DWITH_NTP
 endif
 
-METRICSCFLAGS =
 ifeq ($(WITH_METRICS),1)
-METRICSCFLAGS = -DWITH_METRICS
+override CPPFLAGS += -DWITH_METRICS
 endif
 
 all: httpdate
 
 httpdate: $(OBJS)
-	$(CC) $(CFLAGS) $(NTPCFLAGS) $(METRICSCFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) $(NTPCFLAGS) $(METRICSCFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Local test suite first (no external network needed: synthetic servers on
 # 127.0.0.1), then the network smoke test

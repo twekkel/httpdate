@@ -131,7 +131,6 @@ static double now_s(void) {
 struct estimate { double offset, slope; };
 
 static struct estimate history_push(double offset, double t) {
-  // Append to the ring, dropping the oldest sample when full
   if (hist_n == HISTORY_LEN)
     memmove(hist, hist + 1, (HISTORY_LEN - 1) * sizeof *hist);
   else
@@ -146,7 +145,7 @@ static struct estimate history_push(double offset, double t) {
   insert_sort(offs, n);
 
   if (n < HISTORY_MIN_TS) {
-    // Lower median: with a spike on the newest sample the spike is the max
+    // Lower median: a lone spike can only win at n = 2
     return (struct estimate){ offs[(n - 1) / 2], 0.0 };
   }
 
@@ -172,8 +171,7 @@ static struct estimate history_push(double offset, double t) {
   return (struct estimate){ inter[n / 2] + slope * t, slope };
 }
 
-// Record one round's jitter into the server's ring, dropping the oldest
-// entry when full
+// Record one round's jitter for server i, dropping the oldest when full
 static void jitter_note(int i, double j) {
   double *r = server_jitter[i];
   if (server_jitter_n[i] == HISTORY_LEN)

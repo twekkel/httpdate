@@ -152,13 +152,6 @@ int main(void) {
     e = history_push(0.001 * k, 1e9 + k * 60.0);
   check("estimate is current, not half-window stale", dabs(e.offset - 0.007) < 1e-9);
 
-  // An external clock step (> HISTORY_JUMP) invalidates the whole history
-  history_clear_all();
-  for (int k = 0; k < 6; k++)
-    e = history_push(0.001 * k, 1e9 + k * 60.0);
-  e = history_push(120.0, 1e9 + 6 * 60.0);
-  check("external clock step clears the history", hist_n == 1);
-
   // The regression slope is only meaningful once the Theil-Sen fit is used
   history_clear_all();
   for (int k = 0; k < 4; k++)

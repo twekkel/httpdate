@@ -76,9 +76,6 @@ static long ip_resolve   = CURL_IPRESOLVE_WHATEVER;
 // Rounds of history before the Theil-Sen fit is trusted: below this the
 // estimate is the median of raw offsets. Tune here.
 #define HISTORY_MIN_TS 5
-// A consensus jump larger than this between rounds is an external clock
-// step, not drift (500 PPM over the longest sleep is ~8 s): start over
-#define HISTORY_JUMP 60.0
 // Jitter scores are computed from this many of the most recent polls, so
 // servers bisected at different precisions stay comparable
 #define JITTER_SAMPLES 4
@@ -117,8 +114,7 @@ static void history_clear_all(void) {
 
 static double now_s(void) {
   // CLOCK_REALTIME, not MONOTONIC: offsets are measured against the wall
-  // clock, so their timestamps must be wall-clock too; an external step is
-  // caught as a history jump in history_push
+  // clock, so their timestamps must be wall-clock too
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec / NS_SEC;
@@ -135,12 +131,6 @@ static double now_s(void) {
 struct estimate { double offset, slope; };
 
 static struct estimate history_push(double offset, double t) {
-  // An external step of the wall clock (admin, VM resume) shifts all later
-  // offsets by the step amount, invalidating the stored samples just like
-  // our own set_clock does. Detect the jump and start over instead of
-  // training the regression on the old clock for HISTORY_LEN rounds.
-  if (hist_n > 0 && dabs(offset - hist[hist_n - 1].offset) > HISTORY_JUMP)
-    history_clear_all();
   // Append to the ring, dropping the oldest sample when full
   if (hist_n == HISTORY_LEN)
     memmove(hist, hist + 1, (HISTORY_LEN - 1) * sizeof *hist);
@@ -459,11 +449,9 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
     // rtt_ns contains round trip time in nanoseconds
     rtt_ns = get_rtt(curl);
-    // A spiked poll arrives late enough to cross the second boundary, so its
-    // tick is unreliable: retry the same "when"; if the retry also spikes,
-    // keep the current direction instead of trusting the flipped tick
-    bool spiked = rtt_ns - min_ns > llabs(nap);
-    if (spiked && retries > 0) {
+    // A spiked poll can cross the second boundary, so retry the same "when"
+    // once before accepting the sample
+    if (rtt_ns - min_ns > llabs(nap) && retries > 0) {
       retries--;
       if (verbose > 1)
         print_log(0, "%s poll spiked %lld ms, retrying", url, rtt_ns / 1000000L);
@@ -491,11 +479,11 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     long long half = llabs(nap) >> 1;
     nap = nap < 0 ? -half : half;
     if (polls > 1) {
-      if (!spiked && sec_offset != prev_offset) nap = -nap;
+      if (sec_offset != prev_offset) nap = -nap;
     } else {
       first_offset = sec_offset;
     }
-    if (!spiked) prev_offset = sec_offset;
+    prev_offset = sec_offset;
 
     if (verbose > 1)
       print_log(0, "%-25s %s (%lld ms) => %lld", url, remotetime,

@@ -192,7 +192,6 @@ static double server_median_jitter(int i) {
   return tmp[n / 2];
 }
 
-
 #ifdef WITH_NTP
 static volatile sig_atomic_t ntp_pid  = -1;  // written by signal handlers
 static volatile sig_atomic_t ntp_died = 0;   // set when the NTP child exits

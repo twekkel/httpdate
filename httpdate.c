@@ -852,7 +852,7 @@ static int update_clock(double avgtime, long long resolution, double rtt, int in
       // elapsed time with a single sample
       double elapsed = (double)(time(NULL) - starttime);
       double drift = drift_slope_valid ? drift_slope : raw_avgtime / elapsed;
-      print_log(0, "Drift %.3f PPM, %.2f s/day", drift * 1e6, drift * 86400);
+      print_log(0, "Drift %.2f PPM, %.3f s/day", drift * 1e6, drift * 86400);
 
       // Adjust the clock frequency, weighted by elapsed time
       double applied = 0.0;

@@ -727,13 +727,11 @@ static int parse_args(int argc, char *argv[]) {
         daemon_mode = true;
         background = true;
         set_log_dest(LOG_DEST_SYSLOG);
-        if (!is_drift_mode()) sync_mode = SYNC_MODE_ADJUST;
         break;
       case 'F':
         seen |= OPT_FOREGROUND;
         daemon_mode = true;
         set_log_dest(LOG_DEST_CONSOLE);
-        if (!is_drift_mode()) sync_mode = SYNC_MODE_ADJUST;
         break;
       case 'h':
         show_help();
@@ -798,6 +796,8 @@ static int parse_args(int argc, char *argv[]) {
     fprintf(stderr, "Error: -s is not valid in daemon mode (-D or -F)\n");
     exit(1);
   }
+
+  if (daemon_mode && !is_drift_mode()) sync_mode = SYNC_MODE_ADJUST;
 
   // Default precision is 9 for drift mode, unless -p was given.
   if (!precision)

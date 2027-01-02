@@ -248,9 +248,8 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
   struct timespec wake;
   char remotetime[21] = {0};
   int ret = -1;
-  double last_rtt = 0.0;
-  double total_rtt = 0.0;
-  double min_rtt = 0.0, max_rtt = 0.0;
+  long long total_ns = 0;
+  long long min_ns = 0, max_ns = 0;
   long long sec_offset = 0, first_offset = 0, prev_offset = 0;
   long long nap = NS_SEC;
   long long rtt_ns = 0;
@@ -270,15 +269,14 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     goto cleanup;
   }
   rtt_ns = get_rtt(curl);
-  last_rtt = (double)rtt_ns * 1e-9;
-  min_rtt = max_rtt = last_rtt;
+  min_ns = max_ns = rtt_ns;
 
   do {
     if (verbose > 1)
       print_log(0, "bisect: %i, when: %09lli", polls, when);
 
     // Wait till we reach the desired time, "when" - latency
-    target = (when - rtt_ns / 2) % NS_SEC;
+    target = (when - min_ns / 2) % NS_SEC;
     if (target < 0) target += NS_SEC;
 
     // Absolute wake time: next moment the wall clock reads "target" ns
@@ -287,7 +285,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     wake.tv_nsec = target;
 
     // Local second in which the request reaches the server
-    time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + rtt_ns / 2) / NS_SEC;
+    time_t local_sec = wake.tv_sec + ((long long)wake.tv_nsec + min_ns / 2) / NS_SEC;
 
     // clock_nanosleep returns the error number, not -1/errno
     int sleep_rc;
@@ -307,9 +305,8 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
 
     // rtt_ns contains round trip time in nanoseconds
     rtt_ns = get_rtt(curl);
-    last_rtt = (double)rtt_ns * 1e-9;
-    if (last_rtt < min_rtt) min_rtt = last_rtt;
-    if (last_rtt > max_rtt) max_rtt = last_rtt;
+    if (rtt_ns < min_ns) min_ns = rtt_ns;
+    if (rtt_ns > max_ns) max_ns = rtt_ns;
 
     if (remotetime[0] == '\0') {
       print_log(1, "%s no timestamp", url);
@@ -323,7 +320,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     }
 
     polls++;
-    total_rtt += last_rtt;
+    total_ns += rtt_ns;
 
     // Right-shifting a negative long long is implementation-defined
     long long half = llabs(nap) >> 1;
@@ -343,12 +340,11 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     when += nap;
 
     // Stop if the RTT jitter exceeds the current bisection step size
-    double jitter = max_rtt - min_rtt;
-    double step_size = (double)llabs(nap) / NS_SEC;
-    if (jitter > step_size) {
+    if (max_ns - min_ns > llabs(nap)) {
       if (verbose > 1)
         print_log(0, "%s RTT jitter %lld ms exceeds step size %lld ms",
-          url, to_ms(jitter), to_ms(step_size));
+          url, to_ms((double)(max_ns - min_ns) / NS_SEC),
+          to_ms((double)llabs(nap) / NS_SEC));
       break;
     }
   } while (polls < precision);
@@ -360,7 +356,7 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
   *offset = -(double)first_offset + 1.0 - (double)when / (double)NS_SEC;
 
   // Average RTT is only used to weight the servers in main()
-  *rtt = total_rtt / polls;
+  *rtt = (double)total_ns / polls * 1e-9;
 
   ret = 0;
 
@@ -695,8 +691,7 @@ static void write_httpdate_metrics(double offset, long long resolution,
 
 // Parse the command line into the globals. Returns the precision.
 static int parse_args(int argc, char *argv[]) {
-  int         precision     = DEFAULT_PRECISION;
-  int         precision_set = 0;
+  int         precision     = 0;
   const char *proxy_arg     = NULL;
   bool        no_proxy      = false;
   int         param;
@@ -758,13 +753,12 @@ static int parse_args(int argc, char *argv[]) {
         break;
       case 'p': {
         char *endptr;
-        precision = (int)strtol(optarg, &endptr, 10);
-        if (endptr == optarg || *endptr != '\0' ||
-            precision < 1 || precision > 9) {
+        long value = strtol(optarg, &endptr, 10);
+        if (endptr == optarg || *endptr != '\0' || value < 1 || value > 9) {
           fprintf(stderr, "Error: precision must be between 1 and 9\n");
           exit(1);
         }
-        precision_set = 1;
+        precision = (int)value;
         break;
       }
       case 'P':
@@ -812,9 +806,9 @@ static int parse_args(int argc, char *argv[]) {
     exit(1);
   }
 
-  // -x uses maximum precision unless -p is explicitly specified.
-  if (is_drift_mode() && !precision_set)
-    precision = 9;
+  // Default precision is 9 for drift mode, unless -p was given.
+  if (!precision)
+    precision = is_drift_mode() ? 9 : DEFAULT_PRECISION;
   // -P overrides -n; otherwise use proxy environment variables.
   proxy = proxy_arg ? proxy_arg : (no_proxy ? "" : NULL);
 

@@ -46,10 +46,8 @@
 
 // Prometheus metrics (-M) are a build-time feature, like the NTP server
 #ifdef WITH_METRICS
-#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  " [-M dir]"
 #else
-#define OPTSTR_METRICS "M:"
 #define USAGE_METRICS  ""
 #endif
 
@@ -702,7 +700,7 @@ static int parse_args(int argc, char *argv[]) {
   };
   int seen = 0;
 
-  while ((param = getopt(argc, argv, "46acdDFhn" OPTSTR_METRICS "p:P:sStvx")) != -1)
+  while ((param = getopt(argc, argv, "46acdDFhnM:p:P:sStvx")) != -1)
     switch(param) {
       case '4':
         seen |= OPT_IPV4;

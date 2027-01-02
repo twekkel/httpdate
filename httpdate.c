@@ -322,14 +322,11 @@ static int bisect(const char *url, int precision, double *offset, double *rtt,
     polls++;
     total_ns += rtt_ns;
 
-    // Right-shifting a negative long long is implementation-defined
-    long long half = llabs(nap) >> 1;
-    nap = nap < 0 ? -half : half;
-    if (polls > 1) {
-      if (sec_offset != prev_offset) nap = -nap;
-    } else {
+    nap /= 2;
+    if (polls == 1)
       first_offset = sec_offset;
-    }
+    else if (sec_offset != prev_offset)
+      nap = -nap;
     prev_offset = sec_offset;
 
     if (verbose > 1) {

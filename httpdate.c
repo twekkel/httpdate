@@ -110,20 +110,16 @@ static long long offset_sec(const char *remotetime, time_t local_sec) {
 }
 
 static int set_clock(double timedelta) {
-  struct timespec now, d;
+  struct timespec now;
   char   buffer[32] = {0};
 
-  // Integer arithmetic: a double fold can round tv_nsec to 1e9 (EINVAL)
-  d.tv_sec  = (time_t)timedelta;
-  d.tv_nsec = (long)((timedelta - (double)d.tv_sec) * 1e9);
-  if (d.tv_nsec < 0) { d.tv_nsec += NS_SEC; d.tv_sec--; }
-  if (d.tv_nsec >= NS_SEC) { d.tv_nsec -= NS_SEC; d.tv_sec++; }
-
+  // The fractional delta is bounded by one second, so normalize after adding
+  time_t sec = (time_t)timedelta;
   clock_gettime(CLOCK_REALTIME, &now);
-  now.tv_sec  += d.tv_sec;
-  now.tv_nsec += d.tv_nsec;
+  now.tv_sec  += sec;
+  now.tv_nsec += (long)((timedelta - (double)sec) * 1e9);
   if (now.tv_nsec >= NS_SEC) { now.tv_nsec -= NS_SEC; now.tv_sec++; }
-  if (now.tv_nsec < 0)          { now.tv_nsec += NS_SEC; now.tv_sec--; }
+  else if (now.tv_nsec < 0)  { now.tv_nsec += NS_SEC; now.tv_sec--; }
 
   int ret = clock_settime(CLOCK_REALTIME, &now);
 
